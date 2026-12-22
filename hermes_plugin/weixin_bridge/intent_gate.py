@@ -123,12 +123,12 @@ class TypeSafeIntentClient:
                     "type": "choice",
                     "instructions": (
                         "判断当前群消息的真实对话对象与意图。没有@机器人时必须极度克制："
-                        "只有当说话者明确在向AI助手提问、求助或继续刚才与AI的直接对话时才选 reply_required；"
-                        "群友互相交流、自言自语或指向不明均不得选 reply_required。"
+                        "只有当说话者明确在向AI助手提问、求助或紧接AI上一轮回复继续追问时才选 reply_required；"
+                        "群友互相交流、泛泛询问群友或指向不明均不得选 reply_required。"
                     ),
                     "criteria": {
-                        "reply_required": "明确向AI助手提问、下达指令，或紧接AI上一轮回复继续追问",
-                        "human_to_human": "群内人类成员之间的正常对话、讨论或汇报",
+                        "reply_required": "明确向AI助手提问、点名AI助手名字求助、下达指令，或紧接AI上一轮回复继续追问",
+                        "human_to_human": "群内人类成员之间的正常对话、讨论或泛泛询问群友",
                         "chitchat_or_ambiguous": "闲聊、感叹、表情、不明确指代谁的随口一问",
                         "ignore": "系统提示、刷屏、无意义字符或纯转发",
                     },
@@ -136,8 +136,8 @@ class TypeSafeIntentClient:
                 "should_reply": {
                     "type": "noul",
                     "instructions": (
-                        "在没有@机器人的前提下，AI助手是否应该在群里公开回复这条消息？"
-                        "只有非常确定是在问机器人时才答是。"
+                        f"说话者是否明确在向AI助手（{'/'.join(bot_names)}）提问、点名求助或紧接AI上一轮回复追问？"
+                        "如果是群友间对话或泛泛提问则答否。"
                     ),
                 },
             },
@@ -164,7 +164,7 @@ class GroupIntentGate:
         context_window_size: int = 10,
         context_ttl_seconds: int = 600,
         non_mention_cooldown_seconds: float = 15.0,
-        default_noul_threshold: float = 0.65,
+        default_noul_threshold: float = 0.80,
         default_confidence_min: float = 0.80,
     ) -> None:
         self.client = typesafe_client or TypeSafeIntentClient()

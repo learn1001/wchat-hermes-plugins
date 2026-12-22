@@ -1,0 +1,22 @@
+server:
+  host: "127.0.0.1"
+  port: 18790
+  db_path: "./data/bridge.db"
+  audit_log_dir: "./logs/audit"
+
+driver:
+  type: "windows"
+  windows:
+    read_backend: "weflow"             # weflow | chatlog
+    weflow_http_url: "http://127.0.0.1:5031"
+    weflow_ws_url: "ws://127.0.0.1:5032"
+    chatlog_http_url: "http://127.0.0.1:5030"
+    chatlog_poll_interval_ms: 800
+    sender_url: "http://127.0.0.1:5034"
+    sender_token: ""                   # 可通过环境变量 WINDOWS_SENDER_TOKEN 覆盖
+    window_title_strict: true
+
+send_policy:
+  ack_timeout_seconds: 15.0
+  ui_send_cooldown_ms: 400
+  allow_file_roots: []

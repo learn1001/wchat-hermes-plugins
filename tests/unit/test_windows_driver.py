@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import httpx
+
+from bridge_core.app import BridgeRuntime
+from bridge_core.config import BridgeConfig, DriverConfig, SendPolicyConfig, ServerConfig, WindowsDriverConfig
+from bridge_core.drivers.windows import WindowsDriver
+from bridge_core.models import ChatType, DeliveryState, NormalizedMessage, SendTextRequest, SessionBinding
+
+
+async def test_windows_driver_weflow_and_sender_status_machine(tmp_path: Path) -> None:
+    room_id = "123456@chatroom"
+    my_wxid = "wxid_win_bot"
+    sender_state = {"mode": "ok"}
+    sent_requests: list[dict] = []
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith("http://weflow.local/health"):
+            return httpx.Response(200, json={"status": "ok"})
+        if url.startswith("http://weflow.local/api/v1/sessions"):
+            return httpx.Response(200, json={"sessions": [{"username": room_id, "displayName": "Win群"}]})
+        if url.startswith("http://weflow.local/api/v1/messages"):
+            return httpx.Response(
+                200,
+                json={
+                    "members": [{"platformId": "wxid_alice", "groupNickname": "Alice"}],
+                    "messages": [
+                        {
+                            "sender": "wxid_alice",
+                            "timestamp": 1700000100,
+                            "type": 0,
+                            "content": "历史消息",
+                            "platformMessageId": "svr_001",
+                        }
+                    ],
+                },
+            )
+        if url.startswith("http://sender.local/health"):
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok" if sender_state["mode"] == "ok" else "degraded",
+                    "desktop_locked": sender_state["mode"] == "locked",
+                    "interactive": sender_state["mode"] != "locked",
+                    "wechat_running": True,
+                },
+            )
+        if url.startswith("http://sender.local/send"):
+            assert request.headers.get("X-Sender-Token") == "win_tok"
+            body = json.loads(request.content.decode("utf-8"))
+            sent_requests.append(body)
+            if sender_state["mode"] == "locked":
+                return httpx.Response(409, json={"executed": False, "error_code": "DESKTOP_LOCKED", "detail": "Locked"})
+            if sender_state["mode"] == "mismatch":
+                return httpx.Response(
+                    422, json={"executed": False, "error_code": "WINDOW_TITLE_MISMATCH", "detail": "Mismatch"}
+                )
+            return httpx.Response(200, json={"executed": True})
+        return httpx.Response(404)
+
+    driver = WindowsDriver(
+        read_backend="weflow",
+        weflow_http_url="http://weflow.local",
+        sender_url="http://sender.local",
+        sender_token="win_tok",
+        my_wxid=my_wxid,
+        display_name="Hermes助手",
+        subscribed_sessions=[room_id],
+        http_transport=httpx.MockTransport(transport_handler),
+    )
+
+    acc = await driver.get_account_status()
+    assert acc.platform == "windows"
+    assert acc.online is True
+    assert acc.capabilities["send_text"] is True
+    assert acc.capabilities["desktop_unlocked"] is True
+
+    # Verify locked desktop reflected in account capabilities
+    sender_state["mode"] = "locked"
+    acc_locked = await driver.get_account_status()
+    assert acc_locked.capabilities["desktop_unlocked"] is False
+    assert acc_locked.capabilities["send_text"] is False
+
+    # Wire into BridgeRuntime to verify full delivery lifecycle
+    binding = SessionBinding(
+        session_id=room_id,
+        chat_type=ChatType.GROUP,
+        display_name="Win群",
+        search_target="Win群",
+        expected_window_title="Win群",
+        allow_read=True,
+        allow_send=True,
+    )
+    cfg = BridgeConfig(
+        server=ServerConfig(db_path=str(tmp_path / "bridge.db"), audit_log_dir=str(tmp_path / "audit")),
+        driver=DriverConfig(type="windows", windows=WindowsDriverConfig(sender_token="win_tok")),
+        send_policy=SendPolicyConfig(ack_timeout_seconds=0.3, ui_send_cooldown_ms=10),
+        sessions=[binding],
+        my_wxid=my_wxid,
+    )
+    runtime = BridgeRuntime(cfg, driver=driver)
+
+    # 1. Locked desktop -> FAILED(DESKTOP_LOCKED)
+    rec_locked = await runtime.send_queue.submit_text(
+        SendTextRequest(session_id=room_id, text="锁屏测试", idempotency_key="win_idem_lock"),
+        wait_ack=True,
+    )
+    assert rec_locked.state == DeliveryState.FAILED
+    assert rec_locked.error_code == "DESKTOP_LOCKED"
+
+    # 2. Title mismatch -> FAILED(WINDOW_TITLE_MISMATCH)
+    sender_state["mode"] = "mismatch"
+    rec_mis = await runtime.send_queue.submit_text(
+        SendTextRequest(session_id=room_id, text="标题校验测试", idempotency_key="win_idem_mis"),
+        wait_ack=True,
+    )
+    assert rec_mis.state == DeliveryState.FAILED
+    assert rec_mis.error_code == "WINDOW_TITLE_MISMATCH"
+    assert sent_requests[-1]["expectedWindowTitle"] == "Win群"
+
+    # 3. OK + no echo -> UNKNOWN (no retry)
+    sender_state["mode"] = "ok"
+    rec_unknown = await runtime.send_queue.submit_text(
+        SendTextRequest(session_id=room_id, text="无回流测试", idempotency_key="win_idem_unk"),
+        wait_ack=True,
+    )
+    assert rec_unknown.state == DeliveryState.UNKNOWN
+
+    # 4. OK + self echo -> CONFIRMED
+    import asyncio
+
+    async def _send_and_echo():
+        task = asyncio.create_task(
+            runtime.send_queue.submit_text(
+                SendTextRequest(session_id=room_id, text="成功回流", idempotency_key="win_idem_ok"),
+                wait_ack=True,
+            )
+        )
+        await asyncio.sleep(0.05)
+        await runtime.handle_driver_message(
+            NormalizedMessage(
+                session_id=room_id,
+                chat_type=ChatType.GROUP,
+                platform_message_id="svr_echo_1",
+                sort_seq=1700000200000,
+                timestamp=1700000200,
+                sender_id=my_wxid,
+                is_self=True,
+                content="成功回流",
+            )
+        )
+        return await task
+
+    rec_ok = await _send_and_echo()
+    assert rec_ok.state == DeliveryState.CONFIRMED
+    assert rec_ok.platform_message_id == "svr_echo_1"
+
+    await runtime.send_queue.shutdown()
+    await driver._http.aclose()
+    runtime.store.close()
+
+
+async def test_windows_driver_chatlog_backend_polling() -> None:
+    room_id = "999@chatroom"
+    poll_round = {"step": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/api/v1/session" in url:
+            return httpx.Response(200, json={"items": [{"userName": room_id, "nickName": "Chatlog群", "nTime": 1700000100}]})
+        if "/api/v1/chatroom" in url:
+            return httpx.Response(
+                200,
+                json={"items": [{"name": room_id, "users": [{"userName": "wxid_a", "displayName": "Alice"}]}]},
+            )
+        if "/api/v1/chatlog" in url:
+            if poll_round["step"] == 0:
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": "cl_1",
+                                "seq": 100,
+                                "time": "2026-12-22T18:00:00+08:00",
+                                "sender": "wxid_a",
+                                "senderName": "Alice",
+                                "type": 1,
+                                "content": "旧消息",
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "cl_1",
+                            "seq": 100,
+                            "time": "2026-12-22T18:00:00+08:00",
+                            "sender": "wxid_a",
+                            "senderName": "Alice",
+                            "type": 1,
+                            "content": "旧消息",
+                        },
+                        {
+                            "id": "cl_2",
+                            "seq": 101,
+                            "time": "2026-12-22T18:00:05+08:00",
+                            "sender": "wxid_a",
+                            "senderName": "Alice",
+                            "type": 1,
+                            "content": "@Hermes助手 chatlog 新消息",
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"status": "ok", "desktop_locked": False, "interactive": True, "wechat_running": True})
+
+    driver = WindowsDriver(
+        read_backend="chatlog",
+        chatlog_http_url="http://chatlog.local",
+        sender_url="http://sender.local",
+        subscribed_sessions=[room_id],
+        http_transport=httpx.MockTransport(handler),
+    )
+
+    sessions = await driver.list_sessions()
+    assert sessions[0]["username"] == room_id
+    members = await driver.get_group_members(room_id)
+    assert members[0]["displayName"] == "Alice"
+
+    received: list[NormalizedMessage] = []
+
+    async def _on_msg(m: NormalizedMessage) -> None:
+        received.append(m)
+
+    # First poll establishes baseline without emitting old message
+    await driver.poll_chatlog_once(_on_msg)
+    assert received == []
+
+    # Second poll emits only seq=101
+    poll_round["step"] = 1
+    await driver.poll_chatlog_once(_on_msg)
+    assert len(received) == 1
+    assert received[0].platform_message_id == "cl_2"
+    assert "chatlog 新消息" in received[0].content
+
+    await driver._http.aclose()

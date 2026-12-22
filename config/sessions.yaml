@@ -7,6 +7,6 @@ sessions:
     allow_read: true
     allow_send: true
     intent_gate_enabled: true
-    intent_threshold: 0.65
+    intent_threshold: 0.80
     intent_confidence_min: 0.80
     group_aliases: ["Hermes助手", "小赫"]

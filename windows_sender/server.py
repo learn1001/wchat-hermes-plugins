@@ -1,0 +1,93 @@
+"""FastAPI HTTP service exposing /health and serialized /send for Windows WeChat."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+from typing import Any, Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from windows_sender.backend import WindowsDesktopBackend
+
+
+class WindowsSendRequest(BaseModel):
+    target: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=8000)
+    expectedWindowTitle: Optional[str] = None
+
+
+def create_sender_app(
+    backend: WindowsDesktopBackend,
+    *,
+    api_token: str = "",
+) -> FastAPI:
+    """Create the Windows sender FastAPI app with global UI lock and lock-screen safety."""
+    app = FastAPI(title="WeChat Windows UIA Sender", version="0.1.0")
+    ui_lock = asyncio.Lock()
+
+    def require_token(x_sender_token: Optional[str] = Header(default=None, alias="X-Sender-Token")) -> None:
+        expected = api_token.strip()
+        if not expected:
+            return
+        if not x_sender_token or not hmac.compare_digest(x_sender_token, expected):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-Sender-Token")
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        state = await asyncio.to_thread(backend.check_desktop_state)
+        return {
+            "status": "ok" if (not state.desktop_locked and state.interactive and state.wechat_running) else "degraded",
+            "desktop_locked": state.desktop_locked,
+            "interactive": state.interactive,
+            "wechat_running": state.wechat_running,
+            "detail": state.detail,
+        }
+
+    @app.post("/send", dependencies=[Depends(require_token)])
+    async def send(req: WindowsSendRequest) -> JSONResponse:
+        async with ui_lock:
+            state = await asyncio.to_thread(backend.check_desktop_state)
+            if state.desktop_locked or not state.interactive:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "executed": False,
+                        "error_code": "DESKTOP_LOCKED",
+                        "detail": state.detail or "Windows desktop is locked or non-interactive",
+                    },
+                )
+            if not state.wechat_running:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "executed": False,
+                        "error_code": "WECHAT_WINDOW_NOT_FOUND",
+                        "detail": "WeChat desktop window not found",
+                    },
+                )
+
+            def _execute_ui() -> tuple[int, dict[str, Any]]:
+                if not backend.focus_wechat():
+                    return 503, {
+                        "executed": False,
+                        "error_code": "WECHAT_FOCUS_FAILED",
+                        "detail": "Failed to focus WeChat window",
+                    }
+                backend.search_and_open_chat(req.target)
+                expected = (req.expectedWindowTitle or "").strip()
+                if expected and not backend.verify_active_chat_title(expected):
+                    return 422, {
+                        "executed": False,
+                        "error_code": "WINDOW_TITLE_MISMATCH",
+                        "detail": f"Active WeChat window title did not match {expected!r}",
+                    }
+                backend.paste_and_send_text(req.text)
+                return 200, {"executed": True, "error_code": None, "detail": "OK"}
+
+            status_code, payload = await asyncio.to_thread(_execute_ui)
+            return JSONResponse(status_code=status_code, content=payload)
+
+    return app

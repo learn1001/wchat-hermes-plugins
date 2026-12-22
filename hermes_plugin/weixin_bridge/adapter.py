@@ -247,12 +247,12 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
 
 
 def check_requirements() -> bool:
-    return bool(os.getenv("WEIXIN_BRIDGE_URL", "").strip() or True)
+    return bool(os.getenv("WEIXIN_BRIDGE_URL", "").strip())
 
 
 def validate_config(config: Any) -> bool:
     extra = getattr(config, "extra", {}) or {}
-    return bool(os.getenv("WEIXIN_BRIDGE_URL") or extra.get("bridge_url") or True)
+    return bool(os.getenv("WEIXIN_BRIDGE_URL", "").strip() or str(extra.get("bridge_url") or "").strip())
 
 
 def _env_enablement() -> Optional[dict[str, Any]]:

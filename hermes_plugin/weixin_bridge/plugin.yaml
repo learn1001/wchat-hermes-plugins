@@ -7,6 +7,12 @@ description: >
   and TypeSafe AI System One group intent gating. Coexists independently
   with the official iLink weixin plugin.
 author: wchat
+provides_tools:
+  - weixin_bridge_list_sessions
+  - weixin_bridge_get_messages
+  - weixin_bridge_get_group_members
+provides_hooks: []
+provides_middleware: []
 requires_env:
   - name: WEIXIN_BRIDGE_URL
     description: "Local Bridge Core HTTP base URL (default http://127.0.0.1:18790)"

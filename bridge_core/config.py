@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import yaml
 from dotenv import load_dotenv
@@ -27,9 +27,21 @@ class MacOSDriverConfig(BaseModel):
     window_title_strict: bool = True
 
 
+class WindowsDriverConfig(BaseModel):
+    read_backend: Literal["weflow", "chatlog"] = "weflow"
+    weflow_http_url: str = "http://127.0.0.1:5031"
+    weflow_ws_url: str = "ws://127.0.0.1:5032"
+    chatlog_http_url: str = "http://127.0.0.1:5030"
+    chatlog_poll_interval_ms: int = 800
+    sender_url: str = "http://127.0.0.1:5034"
+    sender_token: str = ""
+    window_title_strict: bool = True
+
+
 class DriverConfig(BaseModel):
     type: str = "synthetic"
     macos: MacOSDriverConfig = Field(default_factory=MacOSDriverConfig)
+    windows: WindowsDriverConfig = Field(default_factory=WindowsDriverConfig)
 
 
 class SendPolicyConfig(BaseModel):
@@ -111,4 +123,6 @@ def load_bridge_config(
         cfg.server.db_path = os.environ["WCHAT_DB_PATH"].strip()
     if os.getenv("WCHAT_AUDIT_DIR"):
         cfg.server.audit_log_dir = os.environ["WCHAT_AUDIT_DIR"].strip()
+    if os.getenv("WINDOWS_SENDER_TOKEN"):
+        cfg.driver.windows.sender_token = os.environ["WINDOWS_SENDER_TOKEN"].strip()
     return cfg

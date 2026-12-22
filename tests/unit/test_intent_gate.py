@@ -76,7 +76,7 @@ async def test_intent_gate_typesafe_restrained_approve_and_reject() -> None:
         )
 
     client = TypeSafeIntentClient(api_key="test_key", transport=_mock_transport(handler))
-    gate = GroupIntentGate(typesafe_client=client, non_mention_cooldown_seconds=15.0)
+    gate = GroupIntentGate(typesafe_client=client, non_mention_cooldown_seconds=15.0, default_noul_threshold=0.65)
     now = int(time.time())
 
     # 1. Ordinary chitchat -> rejected

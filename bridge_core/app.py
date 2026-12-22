@@ -14,6 +14,7 @@ from bridge_core.config import BridgeConfig, load_bridge_config
 from bridge_core.drivers.base import PlatformDriver
 from bridge_core.drivers.macos import MacOSDriver
 from bridge_core.drivers.synthetic import SyntheticDriver
+from bridge_core.drivers.windows import WindowsDriver
 from bridge_core.event_bus import EventBus
 from bridge_core.guard import BridgeGuard, GuardError
 from bridge_core.models import (
@@ -62,6 +63,21 @@ class BridgeRuntime:
                 aliases=config.my_aliases or [config.my_display_name],
                 subscribed_sessions=[b.session_id for b in config.sessions if b.allow_read],
                 window_title_strict=config.driver.macos.window_title_strict,
+            )
+        if dtype == "windows":
+            return WindowsDriver(
+                read_backend=config.driver.windows.read_backend,
+                weflow_http_url=config.driver.windows.weflow_http_url,
+                weflow_ws_url=config.driver.windows.weflow_ws_url,
+                chatlog_http_url=config.driver.windows.chatlog_http_url,
+                chatlog_poll_interval_ms=config.driver.windows.chatlog_poll_interval_ms,
+                sender_url=config.driver.windows.sender_url,
+                sender_token=config.driver.windows.sender_token,
+                my_wxid=config.my_wxid,
+                display_name=config.my_display_name,
+                aliases=config.my_aliases or [config.my_display_name],
+                subscribed_sessions=[b.session_id for b in config.sessions if b.allow_read],
+                window_title_strict=config.driver.windows.window_title_strict,
             )
         return SyntheticDriver(
             my_wxid=config.my_wxid,
