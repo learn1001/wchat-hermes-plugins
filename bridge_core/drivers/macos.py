@@ -73,6 +73,14 @@ class MacOSDriver:
             read_ok = resp.status_code == 200 and resp.json().get("status") == "ok"
         except Exception:
             read_ok = False
+
+        send_ok = False
+        try:
+            sresp = await self._http.get(f"{self.wechatbridge_url}/health")
+            send_ok = sresp.status_code == 200 and "OK" in sresp.text.upper()
+        except Exception:
+            send_ok = False
+
         return AccountStatus(
             platform="macos",
             online=read_ok,
@@ -82,7 +90,7 @@ class MacOSDriver:
             capabilities={
                 "read_history": read_ok,
                 "realtime_push": self._ws_connected,
-                "send_text": True,
+                "send_text": send_ok,
                 "send_file": False,
                 "window_title_check": self.window_title_strict,
             },
@@ -165,7 +173,7 @@ class MacOSDriver:
             "target": search_target,
             "text": text,
         }
-        if expected_window_title:
+        if expected_window_title and self.window_title_strict:
             payload["expectedWindowTitle"] = expected_window_title
         try:
             resp = await self._http.post(
@@ -185,9 +193,16 @@ class MacOSDriver:
         if resp.status_code == 200 and body.startswith("OK"):
             return DriverSendOutcome(executed=True)
 
+        if "WINDOW_TITLE_MISMATCH" in body:
+            err_code = "WINDOW_TITLE_MISMATCH"
+        elif resp.status_code == 400:
+            err_code = "WECHATBRIDGE_REJECTED"
+        else:
+            err_code = "WECHATBRIDGE_FAILED"
+
         return DriverSendOutcome(
             executed=False,
             retryable=False,
-            error_code="WECHATBRIDGE_REJECTED" if resp.status_code == 400 else "WECHATBRIDGE_FAILED",
+            error_code=err_code,
             error_message=body[:240],
         )

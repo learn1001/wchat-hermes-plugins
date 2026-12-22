@@ -110,12 +110,19 @@ class _FakePluginContext:
         self.tools.append(kwargs)
 
 
-def test_register_platform_and_scoped_readonly_tools() -> None:
+def test_register_platform_and_scoped_readonly_tools(monkeypatch) -> None:
+    monkeypatch.delenv("WEIXIN_BRIDGE_URL", raising=False)
     ctx = _FakePluginContext()
     register(ctx)
     assert len(ctx.platforms) == 1
     p = ctx.platforms[0]
     assert p["name"] == "weixin_bridge"  # Distinct from official iLink "weixin"
+    assert p["check_fn"]() is True
+    assert p["is_connected"](PlatformConfig()) is False
+    assert p["is_connected"](PlatformConfig(extra={"bridge_url": "http://127.0.0.1:18790"})) is True
+    assert p["apply_yaml_config_fn"](
+        {}, {"bridge_url": "http://127.0.0.1:18799", "bridge_token": "tok"}
+    ) == {"bridge_url": "http://127.0.0.1:18799", "bridge_token": "tok"}
 
     tool_names = {t["name"] for t in ctx.tools}
     assert tool_names == {
@@ -127,6 +134,23 @@ def test_register_platform_and_scoped_readonly_tools() -> None:
         assert t["toolset"] == "weixin_bridge"
         assert t["default_platforms"] == ("weixin_bridge",)
         assert t["is_async"] is True
+
+
+async def test_unconfigured_plugin_fails_closed(monkeypatch) -> None:
+    monkeypatch.delenv("WEIXIN_BRIDGE_URL", raising=False)
+    monkeypatch.delenv("WEIXIN_BRIDGE_TOKEN", raising=False)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    ctx = _FakePluginContext()
+    register(ctx)
+
+    adapter = WeixinBridgeAdapter(PlatformConfig())
+    assert adapter.bridge_url == ""
+    assert await adapter.connect() is False
+
+    list_tool = next(t for t in ctx.tools if t["name"] == "weixin_bridge_list_sessions")
+    res = json.loads(await list_tool["handler"]({}))
+    assert "error" in res
+    await adapter.disconnect()
 
 
 async def test_adapter_inbound_gate_and_unknown_send_not_retried() -> None:
@@ -158,6 +182,16 @@ async def test_adapter_inbound_gate_and_unknown_send_not_retried() -> None:
                 return httpx.Response(
                     200,
                     json={"delivery_id": "dlv_1", "state": "unknown", "error_message": "ACK timeout"},
+                )
+            if "Windows断开" in body["text"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "delivery_id": "dlv_w",
+                        "state": "failed",
+                        "error_code": "WINDOWS_SENDER_UNREACHABLE",
+                        "error_message": "sender offline",
+                    },
                 )
             return httpx.Response(
                 200,
@@ -227,6 +261,11 @@ async def test_adapter_inbound_gate_and_unknown_send_not_retried() -> None:
     assert res_unknown.success is False
     assert res_unknown.retryable is False
     assert res_unknown.error_kind == "unknown"
+
+    res_win_err = await adapter.send("123@chatroom", "Windows断开")
+    assert res_win_err.success is False
+    assert res_win_err.retryable is True
+    assert res_win_err.error_kind == "transient"
 
     res_ok = await adapter.send("123@chatroom", "测试成功")
     assert res_ok.success is True

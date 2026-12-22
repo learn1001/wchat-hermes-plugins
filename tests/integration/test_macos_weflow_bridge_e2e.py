@@ -149,6 +149,10 @@ async def test_macos_weflow_bridge_e2e(tmp_path: Path) -> None:
 
     wcb_app = FastAPI()
 
+    @wcb_app.get("/health")
+    async def handle_wcb_health() -> PlainTextResponse:
+        return PlainTextResponse("OK: HEALTH")
+
     @wcb_app.post("/")
     async def handle_wcb_post(request: Request) -> PlainTextResponse:
         data = await request.json()

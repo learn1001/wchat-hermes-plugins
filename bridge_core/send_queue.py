@@ -47,9 +47,14 @@ class SerialSendQueue:
         self._audit = audit
         self._ack_timeout_seconds = max(0.2, ack_timeout_seconds)
         self._cooldown_seconds = max(0.0, ui_send_cooldown_ms / 1000.0)
-        self._send_lock = asyncio.Lock()
+        self._send_lock: asyncio.Lock | None = None
         self._ack_waiters: dict[str, asyncio.Future[DeliveryRecord]] = {}
         self._timeout_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def _get_send_lock(self) -> asyncio.Lock:
+        if self._send_lock is None:
+            self._send_lock = asyncio.Lock()
+        return self._send_lock
 
     async def submit_text(self, req: SendTextRequest, *, wait_ack: bool = True, wait_timeout: float = 20.0) -> DeliveryRecord:
         existing = self._store.get_delivery_by_idempotency_key(req.idempotency_key)
@@ -110,7 +115,7 @@ class SerialSendQueue:
         expected_window_title: str,
         text: str,
     ) -> None:
-        async with self._send_lock:
+        async with self._get_send_lock():
             if self._guard.kill_switch_active:
                 await self._finalize(
                     delivery_id,

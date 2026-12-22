@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 from typing import Any, Callable, Optional
 
 from .bridge_client import BridgeClient
+from .config_scope import resolve_bridge_connection
 
 
 def register_tools(ctx: Any, client_factory: Optional[Callable[[], BridgeClient]] = None) -> None:
@@ -15,13 +15,16 @@ def register_tools(ctx: Any, client_factory: Optional[Callable[[], BridgeClient]
     def _get_client() -> BridgeClient:
         if client_factory:
             return client_factory()
-        return BridgeClient(
-            base_url=os.getenv("WEIXIN_BRIDGE_URL", "http://127.0.0.1:18790"),
-            token=os.getenv("WEIXIN_BRIDGE_TOKEN", ""),
-        )
+        url, token = resolve_bridge_connection(ctx=ctx)
+        if not url:
+            raise ValueError("WEIXIN_BRIDGE_URL is not configured for the active profile")
+        return BridgeClient(base_url=url, token=token)
 
     async def list_sessions_handler(args: dict[str, Any], **_kw: Any) -> str:
-        client = _get_client()
+        try:
+            client = _get_client()
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
         try:
             sessions = await client.list_sessions(
                 keyword=str(args.get("keyword") or ""),
@@ -35,7 +38,10 @@ def register_tools(ctx: Any, client_factory: Optional[Callable[[], BridgeClient]
         session_id = str(args.get("session_id") or "").strip()
         if not session_id:
             return json.dumps({"error": "session_id is required"}, ensure_ascii=False)
-        client = _get_client()
+        try:
+            client = _get_client()
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
         try:
             msgs = await client.get_messages(
                 session_id,
@@ -51,7 +57,10 @@ def register_tools(ctx: Any, client_factory: Optional[Callable[[], BridgeClient]
         session_id = str(args.get("session_id") or "").strip()
         if not session_id:
             return json.dumps({"error": "session_id is required"}, ensure_ascii=False)
-        client = _get_client()
+        try:
+            client = _get_client()
+        except ValueError as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
         try:
             members = await client.get_group_members(session_id)
             return json.dumps({"session_id": session_id, "count": len(members), "members": members}, ensure_ascii=False)

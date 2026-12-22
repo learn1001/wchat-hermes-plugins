@@ -9,7 +9,8 @@ param(
     [Parameter(Position = 1)]
     [string]$Arg1 = "",
     [Parameter(Position = 2)]
-    [string]$Arg2 = ""
+    [string]$Arg2 = "",
+    [string]$Profile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -115,9 +116,10 @@ switch ($Command) {
     }
     "install-hermes-plugin" {
         $hermesHome = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:USERPROFILE ".hermes" }
-        $target = Join-Path $hermesHome "plugins\weixin-bridge"
+        $pluginRoot = if ($Profile) { Join-Path $hermesHome "profiles\$Profile\plugins" } else { Join-Path $hermesHome "plugins" }
+        $target = Join-Path $pluginRoot "weixin-bridge"
         $src = Join-Path $WchatRoot "hermes_plugin\weixin_bridge"
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        New-Item -ItemType Directory -Force -Path $pluginRoot | Out-Null
         if (Test-Path $target) { Remove-Item $target -Recurse -Force }
         Copy-Item -Recurse -Force $src $target
         Write-Host "Copied weixin-bridge plugin to $target"

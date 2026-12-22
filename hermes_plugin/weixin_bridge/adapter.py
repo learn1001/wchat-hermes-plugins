@@ -5,15 +5,29 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import os
 from typing import Any, Mapping, Optional
+
+try:
+    import httpx as _httpx_probe  # noqa: F401
+    import websockets as _websockets_probe  # noqa: F401
+
+    _DEPS_AVAILABLE = True
+except ImportError:
+    _DEPS_AVAILABLE = False
 
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 
 from .bridge_client import BridgeClient
-from .intent_gate import ContextEntry, GroupIntentGate
+from .config_scope import (
+    apply_bridge_yaml_config,
+    bridge_config_connected,
+    resolve_bridge_connection,
+    seed_bridge_env_extra,
+    setting_from_extra_or_env,
+)
+from .intent_gate import ContextEntry, GroupIntentGate, TypeSafeIntentClient
 from .tools import register_tools
 
 logger = logging.getLogger(__name__)
@@ -36,15 +50,25 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         intent_gate: Optional[GroupIntentGate] = None,
     ) -> None:
         super().__init__(config, Platform("weixin_bridge"))
-        extra = config.extra or {}
-        self.bridge_url = (
-            os.getenv("WEIXIN_BRIDGE_URL") or str(extra.get("bridge_url") or "http://127.0.0.1:18790")
-        ).strip()
-        self.bridge_token = (
-            os.getenv("WEIXIN_BRIDGE_TOKEN") or str(extra.get("bridge_token") or "")
-        ).strip()
-        self.client = bridge_client or BridgeClient(base_url=self.bridge_url, token=self.bridge_token)
-        self.intent_gate = intent_gate or GroupIntentGate()
+        extra = getattr(config, "extra", None) or {}
+        self._custom_client = bridge_client is not None
+        self.bridge_url = setting_from_extra_or_env(extra, "bridge_url", "WEIXIN_BRIDGE_URL", "")
+        self.bridge_token = setting_from_extra_or_env(extra, "bridge_token", "WEIXIN_BRIDGE_TOKEN", "")
+        typesafe_api_key = setting_from_extra_or_env(extra, "typesafe_api_key", "TYPESAFE_API_KEY", "")
+        typesafe_api_url = setting_from_extra_or_env(extra, "typesafe_api_url", "TYPESAFE_API_URL", "")
+
+        self.client = bridge_client or BridgeClient(
+            base_url=self.bridge_url or "http://127.0.0.1:18790",
+            token=self.bridge_token,
+        )
+        if intent_gate is not None:
+            self.intent_gate = intent_gate
+        else:
+            ts_client = TypeSafeIntentClient(
+                api_key=typesafe_api_key,
+                endpoint=typesafe_api_url or None,
+            )
+            self.intent_gate = GroupIntentGate(typesafe_client=ts_client)
         self._ws_task: Optional[asyncio.Task[None]] = None
         self._stopped = False
         self._last_seq = 0
@@ -77,11 +101,35 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         self._stopped = False
+        if not self._custom_client and not self.bridge_url:
+            logger.error("Weixin Bridge: WEIXIN_BRIDGE_URL / extra.bridge_url is not configured")
+            if hasattr(self, "_set_fatal_error"):
+                self._set_fatal_error(
+                    "config_missing",
+                    "WEIXIN_BRIDGE_URL / extra.bridge_url is not configured",
+                    retryable=False,
+                )
+            self._mark_disconnected()
+            return False
+
+        lock_acquired = False
+        if not self._custom_client and hasattr(self, "_acquire_platform_lock"):
+            lock_acquired = self._acquire_platform_lock(
+                "weixin_bridge",
+                self.bridge_url,
+                f"Weixin Bridge at {self.bridge_url}",
+            )
+            if not lock_acquired:
+                self._mark_disconnected()
+                return False
+
         try:
             await self.client.health()
             await self._refresh_metadata()
         except Exception as exc:
             logger.warning("Failed to connect to Weixin Bridge Core at %s: %s", self.bridge_url, exc)
+            if lock_acquired and hasattr(self, "_release_platform_lock"):
+                self._release_platform_lock()
             self._mark_disconnected()
             return False
 
@@ -94,6 +142,8 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._stopped = True
+        if not self._custom_client and hasattr(self, "_release_platform_lock"):
+            self._release_platform_lock()
         if self._ws_task and not self._ws_task.done():
             self._ws_task.cancel()
             try:
@@ -225,7 +275,7 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
                 error_kind="unknown",
             )
         err_code = str(rec.get("error_code") or "")
-        retryable = err_code in {"WECHATBRIDGE_UNREACHABLE"}
+        retryable = err_code in {"WECHATBRIDGE_UNREACHABLE", "WINDOWS_SENDER_UNREACHABLE"}
         return SendResult(
             success=False,
             error=rec.get("error_message") or err_code or "send_failed",
@@ -247,26 +297,22 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
 
 
 def check_requirements() -> bool:
-    return bool(os.getenv("WEIXIN_BRIDGE_URL", "").strip())
+    """Passive dependency check (never triggers installation or env leaks)."""
+    return _DEPS_AVAILABLE
 
 
 def validate_config(config: Any) -> bool:
-    extra = getattr(config, "extra", {}) or {}
-    return bool(os.getenv("WEIXIN_BRIDGE_URL", "").strip() or str(extra.get("bridge_url") or "").strip())
+    extra = getattr(config, "extra", None) or {}
+    return bool(setting_from_extra_or_env(extra, "bridge_url", "WEIXIN_BRIDGE_URL", ""))
+
+
+def is_connected(config: Any) -> bool:
+    """Whether Weixin Bridge has a configured bridge_url in the active profile."""
+    return validate_config(config)
 
 
 def _env_enablement() -> Optional[dict[str, Any]]:
-    url = os.getenv("WEIXIN_BRIDGE_URL", "").strip()
-    if not url:
-        return None
-    seed: dict[str, Any] = {
-        "bridge_url": url,
-        "bridge_token": os.getenv("WEIXIN_BRIDGE_TOKEN", "").strip(),
-    }
-    home = os.getenv("WEIXIN_BRIDGE_HOME_CHANNEL", "").strip()
-    if home:
-        seed["home_channel"] = {"chat_id": home, "name": "Weixin Bridge Home"}
-    return seed
+    return seed_bridge_env_extra()
 
 
 async def _standalone_send(
@@ -278,9 +324,10 @@ async def _standalone_send(
     media_files: Optional[list[str]] = None,
     force_document: bool = False,
 ) -> dict[str, Any]:
-    extra = getattr(pconfig, "extra", {}) or {}
-    url = (os.getenv("WEIXIN_BRIDGE_URL") or str(extra.get("bridge_url") or "http://127.0.0.1:18790")).strip()
-    token = (os.getenv("WEIXIN_BRIDGE_TOKEN") or str(extra.get("bridge_token") or "")).strip()
+    extra = getattr(pconfig, "extra", None) or {}
+    url, token = resolve_bridge_connection(extra)
+    if not url:
+        return {"error": "WEIXIN_BRIDGE_URL is not configured"}
     client = BridgeClient(base_url=url, token=token)
     try:
         rec = await client.send_text(chat_id, message, wait_ack=True)
@@ -299,8 +346,11 @@ def register(ctx: Any) -> None:
         adapter_factory=lambda cfg: WeixinBridgeAdapter(cfg),
         check_fn=check_requirements,
         validate_config=validate_config,
+        is_connected=is_connected,
+        config_connected_fn=bridge_config_connected,
         required_env=["WEIXIN_BRIDGE_URL"],
         env_enablement_fn=_env_enablement,
+        apply_yaml_config_fn=apply_bridge_yaml_config,
         cron_deliver_env_var="WEIXIN_BRIDGE_HOME_CHANNEL",
         standalone_sender_fn=_standalone_send,
         allowed_users_env="WEIXIN_BRIDGE_ALLOWED_USERS",

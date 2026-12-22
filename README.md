@@ -20,7 +20,7 @@
 - **本地 Bridge Core（FastAPI + SQLite WAL，默认 `127.0.0.1:18790`）**
   - **重启边界不重放**：通过 SQLite WAL 持久化消息游标、去重键与事件序列，消除上游在重启首条新消息时重放边界消息的问题。
   - **全局串行发消息队列 & 状态机**：`PENDING -> SENDING -> AWAITING_ACK -> CONFIRMED / UNKNOWN / FAILED`，通过读端回声确认完成 ACK；**`UNKNOWN` 状态绝不自动重试**，防止UI发送不确定时重复发消息。
-  - **强安全护栏**：会话级 `allow_read` / `allow_send` 白名单、全局唯一 `search_target`、发送前窗口标题校验（`expected_window_title`）、紧急 Kill Switch（`POST /api/v1/control/kill-switch`）与密钥脱敏审计日志。
+  - **强安全护栏**：会话级 `allow_read` / `allow_send` 白名单、全局唯一 `search_target`、发送前窗口标题校验（`expected_window_title`）、紧急 Kill Switch（`POST /v1/admin/kill-switch`）与密钥脱敏审计日志。
 - **跨平台驱动解耦**
   - 统一驱动接口支持 `synthetic`（测试）、`macos`、`windows`（Phase 4 规划 `linux`）。
   - **Windows 端零依赖 macOS 第三方仓库**：发送服务 `windows_sender` 完全内置于本仓库中。
@@ -162,11 +162,14 @@ sessions:
 ### 3. 安装 Hermes 插件
 
 ```bash
-./scripts/install_hermes_plugin.sh
+./scripts/install_hermes_plugin.sh                 # 默认 profile
+# ./scripts/install_hermes_plugin.sh --profile <name>  # 多 profile 模式
 hermes plugins validate
 ```
 
-插件会软链到 `$HERMES_HOME/plugins/weixin-bridge`，并与官方 `weixin` 插件互不干扰。
+插件会软链到 `$HERMES_HOME/plugins/weixin-bridge`（或 `$HERMES_HOME/profiles/<name>/plugins/weixin-bridge`），并与官方 `weixin` 插件互不干扰。
+
+> 多 profile 模式下，插件会通过 Hermes 作用域配置接口读取当前 profile 自己的 `.env` 与 `config.yaml`，不会串读启动进程环境变量。
 
 ### 4. macOS 端启动与联调
 
@@ -196,12 +199,15 @@ PowerShell 一键管理命令：
 
 ```powershell
 .\scripts\win_stack.ps1 doctor
-.\scripts\win_stack.ps1 start -ReadBackend weflow   # 或 chatlog
+.\scripts\win_stack.ps1 start
+.\scripts\win_stack.ps1 status
 .\scripts\win_stack.ps1 discover-groups
-.\scripts\win_stack.ps1 test-send -SessionId "你的群@chatroom"
-.\scripts\win_stack.ps1 hermes
+.\scripts\win_stack.ps1 test-send "你的群@chatroom" "测试消息"
+.\scripts\win_stack.ps1 install-hermes-plugin   # 多 profile 可加 -Profile <name>
 .\scripts\win_stack.ps1 stop
 ```
+
+（若读端使用 Go `chatlog`，请在 [config/bridge.windows.yaml](config/bridge.windows.yaml) 中将 `read_backend` 设为 `"chatlog"`。）
 
 详细步骤请参阅 [docs/windows-hermes-testing.md](docs/windows-hermes-testing.md)。
 
@@ -215,7 +221,7 @@ PowerShell 一键管理命令：
    - 发送前校验微信主窗口当前标题/聊天树包含 `expected_window_title`，不一致则立即中止并返回 `WINDOW_TITLE_MISMATCH`；
    - Windows 端在系统锁屏或远程桌面断开时返回 `409 DESKTOP_LOCKED` 拒绝操作 UI。
 3. **`UNKNOWN` 状态不重试**：UI 发送已触发但超过 15 秒未在读端收到回声确认时，标记为 `UNKNOWN`（`retryable=False`），绝不自动重发。
-4. **紧急停机开关（Kill Switch）**：随时可通过 `POST /api/v1/control/kill-switch` 立即熔断全部出站发送。
+4. **紧急停机开关（Kill Switch）**：随时可通过 `POST /v1/admin/kill-switch` 立即熔断全部出站发送。
 5. **零明文密钥与审计脱敏**：审计日志与异常上报自动脱敏 `apikey_*`、`Bearer`、`X-Bridge-Token` 等凭据。
 
 ---

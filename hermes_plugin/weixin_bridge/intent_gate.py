@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 import time
 from collections import deque
@@ -11,6 +10,8 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import httpx
+
+from .config_scope import scoped_secret
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +80,12 @@ class TypeSafeIntentClient:
         timeout_seconds: float = 2.5,
         transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
-        self.api_key = (api_key if api_key is not None else os.getenv("TYPESAFE_API_KEY", "")).strip()
-        self.endpoint = (endpoint or os.getenv("TYPESAFE_API_URL", _TYPESAFE_DEFAULT_URL)).strip()
+        self.api_key = (
+            api_key if api_key is not None else str(scoped_secret("TYPESAFE_API_KEY", "") or "")
+        ).strip()
+        self.endpoint = (
+            endpoint if endpoint is not None else str(scoped_secret("TYPESAFE_API_URL", _TYPESAFE_DEFAULT_URL) or _TYPESAFE_DEFAULT_URL)
+        ).strip()
         self.model = model
         self.timeout = httpx.Timeout(timeout_seconds, connect=min(1.0, timeout_seconds))
         self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport)

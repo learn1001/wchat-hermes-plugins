@@ -17,10 +17,32 @@ resolve_hermes_home() {
   fi
 }
 
-HERMES_HOME_DIR="$(resolve_hermes_home)"
-TARGET_DIR="$HERMES_HOME_DIR/plugins/weixin-bridge"
+PROFILE_NAME=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --profile)
+      if [ -z "${2:-}" ]; then
+        echo "ERROR: --profile requires a profile name" >&2
+        exit 1
+      fi
+      PROFILE_NAME="$2"
+      shift 2
+      ;;
+    *)
+      echo "Usage: $0 [--profile <name>]" >&2
+      exit 1
+      ;;
+  esac
+done
 
-mkdir -p "$HERMES_HOME_DIR/plugins"
+HERMES_HOME_DIR="$(resolve_hermes_home)"
+if [ -n "$PROFILE_NAME" ]; then
+  TARGET_DIR="$HERMES_HOME_DIR/profiles/$PROFILE_NAME/plugins/weixin-bridge"
+else
+  TARGET_DIR="$HERMES_HOME_DIR/plugins/weixin-bridge"
+fi
+
+mkdir -p "$(dirname "$TARGET_DIR")"
 
 if [ -L "$TARGET_DIR" ] || [ -e "$TARGET_DIR" ]; then
   rm -rf "$TARGET_DIR"

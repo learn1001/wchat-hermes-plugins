@@ -26,7 +26,13 @@ def create_sender_app(
 ) -> FastAPI:
     """Create the Windows sender FastAPI app with global UI lock and lock-screen safety."""
     app = FastAPI(title="WeChat Windows UIA Sender", version="0.1.0")
-    ui_lock = asyncio.Lock()
+    ui_lock: Optional[asyncio.Lock] = None
+
+    def _get_ui_lock() -> asyncio.Lock:
+        nonlocal ui_lock
+        if ui_lock is None:
+            ui_lock = asyncio.Lock()
+        return ui_lock
 
     def require_token(x_sender_token: Optional[str] = Header(default=None, alias="X-Sender-Token")) -> None:
         expected = api_token.strip()
@@ -48,7 +54,7 @@ def create_sender_app(
 
     @app.post("/send", dependencies=[Depends(require_token)])
     async def send(req: WindowsSendRequest) -> JSONResponse:
-        async with ui_lock:
+        async with _get_ui_lock():
             state = await asyncio.to_thread(backend.check_desktop_state)
             if state.desktop_locked or not state.interactive:
                 return JSONResponse(
