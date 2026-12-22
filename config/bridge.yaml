@@ -1,0 +1,17 @@
+server:
+  host: "127.0.0.1"
+  port: 18790
+  db_path: "./data/bridge.db"
+  audit_log_dir: "./logs/audit"
+
+driver:
+  type: "synthetic"          # synthetic | macos | windows | linux
+  macos:
+    weflow_http_url: "http://127.0.0.1:5031"
+    weflow_ws_url: "ws://127.0.0.1:5032"
+    wechatbridge_url: "http://127.0.0.1:5033"
+
+send_policy:
+  ack_timeout_seconds: 15.0
+  ui_send_cooldown_ms: 400
+  allow_file_roots: []       # P1 启用 send-file 时必填，默认空禁止一切文件发送

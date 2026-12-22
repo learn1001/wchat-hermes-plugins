@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import json
+import sys
+import time
+import types
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Optional
+
+import httpx
+
+
+def _install_hermes_stubs() -> None:
+    """Provide minimal Hermes gateway stubs so plugin tests run independently of Python 3.14 runtime."""
+    if "gateway" in sys.modules:
+        return
+
+    gateway_mod = types.ModuleType("gateway")
+    config_mod = types.ModuleType("gateway.config")
+    platforms_mod = types.ModuleType("gateway.platforms")
+    base_mod = types.ModuleType("gateway.platforms.base")
+    event_mod = types.ModuleType("gateway.platforms.event")
+
+    class Platform(str):
+        pass
+
+    @dataclass
+    class PlatformConfig:
+        enabled: bool = True
+        extra: dict[str, Any] = field(default_factory=dict)
+
+    @dataclass
+    class SendResult:
+        success: bool
+        message_id: Optional[str] = None
+        error: Optional[str] = None
+        raw_response: Any = None
+        retryable: bool = False
+        retry_after: Optional[float] = None
+        error_kind: Optional[str] = None
+
+    class BasePlatformAdapter:
+        def __init__(self, config: PlatformConfig, platform: Platform) -> None:
+            self.config = config
+            self.platform = platform
+            self.connected = False
+            self.handled_events: list[Any] = []
+
+        def _mark_connected(self) -> None:
+            self.connected = True
+
+        def _mark_disconnected(self) -> None:
+            self.connected = False
+
+        def build_source(self, **kwargs: Any) -> dict[str, Any]:
+            return {"platform": str(self.platform), **kwargs}
+
+        async def handle_message(self, event: Any) -> None:
+            self.handled_events.append(event)
+
+    class MessageType(Enum):
+        TEXT = "text"
+
+    @dataclass
+    class MessageEvent:
+        text: str
+        message_type: MessageType = MessageType.TEXT
+        user_id: Optional[str] = None
+        user_name: Optional[str] = None
+        source: Any = None
+        message_id: Optional[str] = None
+        reply_to_message_id: Optional[str] = None
+        channel_context: Optional[str] = None
+        reply_expected: Optional[bool] = None
+        metadata: dict[str, Any] = field(default_factory=dict)
+
+    config_mod.Platform = Platform
+    config_mod.PlatformConfig = PlatformConfig
+    base_mod.BasePlatformAdapter = BasePlatformAdapter
+    base_mod.SendResult = SendResult
+    event_mod.MessageEvent = MessageEvent
+    event_mod.MessageType = MessageType
+
+    sys.modules["gateway"] = gateway_mod
+    sys.modules["gateway.config"] = config_mod
+    sys.modules["gateway.platforms"] = platforms_mod
+    sys.modules["gateway.platforms.base"] = base_mod
+    sys.modules["gateway.platforms.event"] = event_mod
+
+
+_install_hermes_stubs()
+
+from gateway.config import PlatformConfig  # noqa: E402
+from hermes_plugin.weixin_bridge import register  # noqa: E402
+from hermes_plugin.weixin_bridge.adapter import WeixinBridgeAdapter  # noqa: E402
+from hermes_plugin.weixin_bridge.bridge_client import BridgeClient  # noqa: E402
+from hermes_plugin.weixin_bridge.intent_gate import GroupIntentGate, TypeSafeIntentClient  # noqa: E402
+
+
+class _FakePluginContext:
+    def __init__(self) -> None:
+        self.platforms: list[dict[str, Any]] = []
+        self.tools: list[dict[str, Any]] = []
+
+    def register_platform(self, **kwargs: Any) -> None:
+        self.platforms.append(kwargs)
+
+    def register_tool(self, **kwargs: Any) -> None:
+        self.tools.append(kwargs)
+
+
+def test_register_platform_and_scoped_readonly_tools() -> None:
+    ctx = _FakePluginContext()
+    register(ctx)
+    assert len(ctx.platforms) == 1
+    p = ctx.platforms[0]
+    assert p["name"] == "weixin_bridge"  # Distinct from official iLink "weixin"
+
+    tool_names = {t["name"] for t in ctx.tools}
+    assert tool_names == {
+        "weixin_bridge_list_sessions",
+        "weixin_bridge_get_messages",
+        "weixin_bridge_get_group_members",
+    }
+    for t in ctx.tools:
+        assert t["toolset"] == "weixin_bridge"
+        assert t["default_platforms"] == ("weixin_bridge",)
+        assert t["is_async"] is True
+
+
+async def test_adapter_inbound_gate_and_unknown_send_not_retried() -> None:
+    def bridge_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/account":
+            return httpx.Response(200, json={"display_name": "Hermes助手", "aliases": ["小赫"]})
+        if request.url.path == "/v1/sessions":
+            return httpx.Response(
+                200,
+                json={
+                    "sessions": [
+                        {
+                            "session_id": "123@chatroom",
+                            "chat_type": "group",
+                            "display_name": "研发群",
+                            "intent_gate_enabled": True,
+                            "intent_threshold": 0.65,
+                            "intent_confidence_min": 0.80,
+                            "group_aliases": ["小赫"],
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1/sessions/123@chatroom/messages":
+            return httpx.Response(200, json={"messages": []})
+        if request.url.path == "/v1/messages/send-text":
+            body = json.loads(request.content.decode("utf-8"))
+            if "超时" in body["text"]:
+                return httpx.Response(
+                    200,
+                    json={"delivery_id": "dlv_1", "state": "unknown", "error_message": "ACK timeout"},
+                )
+            return httpx.Response(
+                200,
+                json={"delivery_id": "dlv_2", "state": "confirmed", "platform_message_id": "svr_777"},
+            )
+        return httpx.Response(404)
+
+    def typesafe_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        text = body["state"]["current_message"]["text"]
+        if "闲聊" in text:
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        "intent_action": {"choice": "human_to_human", "confidence": 0.99},
+                        "should_reply": {"noul": 0.02},
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "intent_action": {"choice": "reply_required", "confidence": 0.95},
+                    "should_reply": {"noul": 0.72},
+                }
+            },
+        )
+
+    b_client = BridgeClient(base_url="http://bridge.local", transport=httpx.MockTransport(bridge_handler))
+    ts_client = TypeSafeIntentClient(api_key="test_key", transport=httpx.MockTransport(typesafe_handler))
+    gate = GroupIntentGate(typesafe_client=ts_client, non_mention_cooldown_seconds=0.0)
+    adapter = WeixinBridgeAdapter(PlatformConfig(), bridge_client=b_client, intent_gate=gate)
+    await adapter._refresh_metadata()
+
+    now = int(time.time())
+    # Self echo ignored
+    assert await adapter.process_bridge_message({"session_id": "123@chatroom", "is_self": True, "content": "hi"}) is False
+    # Chitchat dropped by TypeSafe gate
+    assert (
+        await adapter.process_bridge_message(
+            {"session_id": "123@chatroom", "sender_id": "wxid_a", "sender_name": "张三", "content": "纯闲聊哈", "timestamp": now}
+        )
+        is False
+    )
+    # Explicit @bot passes directly with prior chitchat in channel_context
+    assert (
+        await adapter.process_bridge_message(
+            {
+                "session_id": "123@chatroom",
+                "sender_id": "wxid_a",
+                "sender_name": "张三",
+                "content": "@小赫 帮我查一下",
+                "timestamp": now + 1,
+                "platform_message_id": "svr_100",
+            }
+        )
+        is True
+    )
+    assert len(adapter.handled_events) == 1
+    assert "纯闲聊哈" in (adapter.handled_events[0].channel_context or "")
+    assert adapter.handled_events[0].reply_expected is True
+
+    # UNKNOWN state must force retryable=False
+    res_unknown = await adapter.send("123@chatroom", "测试超时")
+    assert res_unknown.success is False
+    assert res_unknown.retryable is False
+    assert res_unknown.error_kind == "unknown"
+
+    res_ok = await adapter.send("123@chatroom", "测试成功")
+    assert res_ok.success is True
+    assert res_ok.message_id == "svr_777"
+
+    await gate.aclose()
+    await b_client.aclose()

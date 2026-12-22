@@ -1,0 +1,35 @@
+name: weixin-bridge
+label: Weixin (Bridge)
+kind: platform
+version: 0.1.0
+description: >
+  Personal WeChat group and DM bridge plugin powered by local Bridge Core
+  and TypeSafe AI System One group intent gating. Coexists independently
+  with the official iLink weixin plugin.
+author: wchat
+requires_env:
+  - name: WEIXIN_BRIDGE_URL
+    description: "Local Bridge Core HTTP base URL (default http://127.0.0.1:18790)"
+    prompt: "Weixin Bridge Core URL"
+    password: false
+optional_env:
+  - name: WEIXIN_BRIDGE_TOKEN
+    description: "Shared X-Bridge-Token for Bridge Core REST/WS authentication"
+    prompt: "Bridge API token"
+    password: true
+  - name: TYPESAFE_API_KEY
+    description: "TypeSafe AI System One API key for non-@ group message intent gating"
+    prompt: "TypeSafe API key"
+    password: true
+  - name: WEIXIN_BRIDGE_HOME_CHANNEL
+    description: "Default session_id for cron / notification delivery"
+    prompt: "Home channel session_id"
+    password: false
+  - name: WEIXIN_BRIDGE_ALLOWED_USERS
+    description: "Comma-separated sender wxids allowed to interact with the bot"
+    prompt: "Allowed sender wxids"
+    password: false
+  - name: WEIXIN_BRIDGE_ALLOW_ALL_USERS
+    description: "Allow any sender inside allowlisted Bridge Core chats (true/false)"
+    prompt: "Allow all users in allowlisted chats? (true/false)"
+    password: false

@@ -1,0 +1,256 @@
+"""FastAPI + WebSocket entrypoint for Bridge Core."""
+
+from __future__ import annotations
+
+import hmac
+from contextlib import asynccontextmanager
+from typing import Any, Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+
+from bridge_core.audit import AuditLogger
+from bridge_core.config import BridgeConfig, load_bridge_config
+from bridge_core.drivers.base import PlatformDriver
+from bridge_core.drivers.macos import MacOSDriver
+from bridge_core.drivers.synthetic import SyntheticDriver
+from bridge_core.event_bus import EventBus
+from bridge_core.guard import BridgeGuard, GuardError
+from bridge_core.models import (
+    DeliveryRecord,
+    KillSwitchRequest,
+    NormalizedMessage,
+    SendFileRequest,
+    SendTextRequest,
+)
+from bridge_core.send_queue import SerialSendQueue
+from bridge_core.store import BridgeStore
+
+
+class BridgeRuntime:
+    """Holds initialized Bridge Core components and handles inbound driver events."""
+
+    def __init__(self, config: BridgeConfig, driver: Optional[PlatformDriver] = None) -> None:
+        self.config = config
+        self.store = BridgeStore(config.server.db_path)
+        self.guard = BridgeGuard(
+            config.sessions,
+            allow_file_roots=config.send_policy.allow_file_roots,
+        )
+        self.audit = AuditLogger(config.server.audit_log_dir)
+        self.event_bus = EventBus(self.store)
+        self.driver: PlatformDriver = driver or self._build_driver(config)
+        self.send_queue = SerialSendQueue(
+            store=self.store,
+            guard=self.guard,
+            driver=self.driver,
+            event_bus=self.event_bus,
+            audit=self.audit,
+            ack_timeout_seconds=config.send_policy.ack_timeout_seconds,
+            ui_send_cooldown_ms=config.send_policy.ui_send_cooldown_ms,
+        )
+
+    def _build_driver(self, config: BridgeConfig) -> PlatformDriver:
+        dtype = config.driver.type.lower()
+        if dtype == "macos":
+            return MacOSDriver(
+                weflow_http_url=config.driver.macos.weflow_http_url,
+                weflow_ws_url=config.driver.macos.weflow_ws_url,
+                wechatbridge_url=config.driver.macos.wechatbridge_url,
+                my_wxid=config.my_wxid,
+                display_name=config.my_display_name,
+                aliases=config.my_aliases or [config.my_display_name],
+                subscribed_sessions=[b.session_id for b in config.sessions if b.allow_read],
+                window_title_strict=config.driver.macos.window_title_strict,
+            )
+        return SyntheticDriver(
+            my_wxid=config.my_wxid,
+            display_name=config.my_display_name,
+            aliases=config.my_aliases or [config.my_display_name],
+            bindings=config.sessions,
+        )
+
+    async def start(self) -> None:
+        await self.driver.start()
+        # Seed baseline cursors for allowlisted sessions when no cursor is persisted yet.
+        for binding in self.guard.list_bindings():
+            if not binding.allow_read or self.store.get_cursor(binding.session_id) is not None:
+                continue
+            try:
+                recent = await self.driver.get_messages(binding.session_id, limit=1, offset=0)
+                if recent:
+                    self.store.seed_cursor_if_absent(recent[-1])
+            except Exception:
+                pass
+        await self.driver.subscribe_events(self.handle_driver_message)
+
+    async def stop(self) -> None:
+        await self.send_queue.shutdown()
+        await self.driver.stop()
+        self.store.close()
+
+    async def handle_driver_message(self, msg: NormalizedMessage) -> None:
+        binding = self.guard.get_binding(msg.session_id)
+        if not binding or not binding.allow_read:
+            return
+
+        if msg.is_self:
+            # Always match outbound echo first; never forward self messages as inbound user turns.
+            await self.send_queue.on_self_message_echo(msg)
+            self.store.accept_inbound_message(msg)
+            return
+
+        if not self.store.accept_inbound_message(msg):
+            self.audit.log(
+                "inbound_deduped",
+                session_id=msg.session_id,
+                sender_id=msg.sender_id,
+                decision="dropped",
+                extra={"platform_message_id": msg.platform_message_id},
+            )
+            return
+
+        self.audit.log(
+            "inbound_received",
+            session_id=msg.session_id,
+            sender_id=msg.sender_id,
+            decision="accepted",
+            extra={"platform_message_id": msg.platform_message_id},
+        )
+        await self.event_bus.publish("new_message", msg.model_dump(mode="json"))
+
+
+def create_app(config: Optional[BridgeConfig] = None, driver: Optional[PlatformDriver] = None) -> FastAPI:
+    cfg = config or load_bridge_config()
+    runtime = BridgeRuntime(cfg, driver=driver)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.runtime = runtime
+        await runtime.start()
+        try:
+            yield
+        finally:
+            await runtime.stop()
+
+    app = FastAPI(title="WeChat Bridge Core", version="0.1.0", lifespan=lifespan)
+
+    @app.exception_handler(GuardError)
+    async def _guard_error_handler(_request, exc: GuardError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error_code": exc.error_code, "detail": exc.message},
+        )
+
+    def require_token(x_bridge_token: Optional[str] = Header(default=None, alias="X-Bridge-Token")) -> None:
+        expected = cfg.api_token
+        if not expected:
+            return
+        if not x_bridge_token or not hmac.compare_digest(x_bridge_token, expected):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-Bridge-Token")
+
+    @app.get("/v1/health")
+    async def health() -> dict[str, Any]:
+        status = await runtime.driver.get_account_status()
+        return {
+            "status": "ok",
+            "platform": status.platform,
+            "online": status.online,
+            "kill_switch_active": runtime.guard.kill_switch_active,
+        }
+
+    @app.get("/v1/account", dependencies=[Depends(require_token)])
+    async def get_account() -> dict[str, Any]:
+        status = await runtime.driver.get_account_status()
+        status.kill_switch_active = runtime.guard.kill_switch_active
+        return status.model_dump(mode="json")
+
+    @app.get("/v1/sessions", dependencies=[Depends(require_token)])
+    async def list_sessions(keyword: str = "", limit: int = 100) -> dict[str, Any]:
+        kw = keyword.lower().strip()
+        items = []
+        for b in runtime.guard.list_bindings():
+            if not b.allow_read:
+                continue
+            if kw and kw not in b.session_id.lower() and kw not in b.display_name.lower():
+                continue
+            items.append(b.model_dump(mode="json"))
+        return {"count": len(items[:limit]), "sessions": items[:limit]}
+
+    @app.get("/v1/sessions/{session_id}/messages", dependencies=[Depends(require_token)])
+    async def get_messages(
+        session_id: str,
+        limit: int = 50,
+        offset: int = 0,
+        keyword: str = "",
+    ) -> dict[str, Any]:
+        runtime.guard.require_read(session_id)
+        msgs = await runtime.driver.get_messages(session_id, limit=limit, offset=offset)
+        if keyword:
+            kw = keyword.lower()
+            msgs = [m for m in msgs if kw in m.content.lower() or kw in (m.sender_name or "").lower()]
+        return {
+            "session_id": session_id,
+            "count": len(msgs),
+            "messages": [m.model_dump(mode="json") for m in msgs],
+        }
+
+    @app.get("/v1/sessions/{session_id}/members", dependencies=[Depends(require_token)])
+    async def get_members(session_id: str) -> dict[str, Any]:
+        runtime.guard.require_read(session_id)
+        members = await runtime.driver.get_group_members(session_id)
+        return {"session_id": session_id, "count": len(members), "members": members}
+
+    @app.get("/v1/contacts", dependencies=[Depends(require_token)])
+    async def list_contacts(keyword: str = "", limit: int = 100) -> dict[str, Any]:
+        contacts = await runtime.driver.list_contacts(keyword=keyword, limit=limit)
+        return {"count": len(contacts), "contacts": contacts}
+
+    @app.post("/v1/messages/send-text", dependencies=[Depends(require_token)])
+    async def send_text(req: SendTextRequest, wait_ack: bool = True) -> DeliveryRecord:
+        return await runtime.send_queue.submit_text(req, wait_ack=wait_ack)
+
+    @app.post("/v1/messages/send-file", dependencies=[Depends(require_token)])
+    async def send_file(req: SendFileRequest) -> dict[str, Any]:
+        runtime.guard.require_send(req.session_id)
+        runtime.guard.validate_file_path(req.file_path)
+        raise HTTPException(status_code=501, detail="send-file is scheduled for P1")
+
+    @app.get("/v1/deliveries/{delivery_id}", dependencies=[Depends(require_token)])
+    async def get_delivery(delivery_id: str) -> DeliveryRecord:
+        rec = runtime.store.get_delivery(delivery_id)
+        if not rec:
+            raise HTTPException(status_code=404, detail="Delivery not found")
+        return rec
+
+    @app.post("/v1/admin/kill-switch", dependencies=[Depends(require_token)])
+    async def set_kill_switch(req: KillSwitchRequest) -> dict[str, Any]:
+        runtime.guard.set_kill_switch(req.active, req.reason)
+        runtime.audit.log("kill_switch", decision="paused" if req.active else "resumed", reason=req.reason)
+        await runtime.event_bus.publish(
+            "status_change",
+            {"kill_switch_active": req.active, "reason": req.reason},
+        )
+        return {"kill_switch_active": runtime.guard.kill_switch_active, "reason": runtime.guard.kill_switch_reason}
+
+    @app.post("/v1/synthetic/inject", dependencies=[Depends(require_token)])
+    async def synthetic_inject(msg: NormalizedMessage) -> dict[str, Any]:
+        if not isinstance(runtime.driver, SyntheticDriver):
+            raise HTTPException(status_code=400, detail="Only available with synthetic driver")
+        await runtime.driver.inject_message(msg)
+        return {"status": "injected"}
+
+    @app.websocket("/v1/events")
+    async def events_ws(ws: WebSocket, after_seq: int = Query(default=0), token: Optional[str] = Query(default=None)):
+        expected = cfg.api_token
+        if expected and (not token or not hmac.compare_digest(token, expected)):
+            await ws.close(code=4401)
+            return
+        await runtime.event_bus.register(ws, after_seq=after_seq)
+        try:
+            while True:
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            await runtime.event_bus.unregister(ws)
+
+    return app
