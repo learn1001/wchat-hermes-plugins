@@ -59,30 +59,48 @@ class SerialSendQueue:
     async def submit_text(self, req: SendTextRequest, *, wait_ack: bool = True, wait_timeout: float = 20.0) -> DeliveryRecord:
         existing = self._store.get_delivery_by_idempotency_key(req.idempotency_key)
         if existing:
-            self._audit.log(
-                "send_idempotent_hit",
+            if existing.state != DeliveryState.FAILED:
+                self._audit.log(
+                    "send_idempotent_hit",
+                    session_id=req.session_id,
+                    delivery_id=existing.delivery_id,
+                    decision=existing.state.value,
+                )
+                return existing
+            # Pre-execution FAILED (executed=False): allow transient retry with same idempotency key.
+            binding = self._guard.require_send(req.session_id)
+            requeued = self._store.reset_failed_delivery(existing.delivery_id)
+            if requeued is None:
+                return self._store.get_delivery(existing.delivery_id) or existing
+            record = requeued
+            delivery_id = record.delivery_id
+        else:
+            binding = self._guard.require_send(req.session_id)
+            now = int(time.time())
+            delivery_id = f"dlv_{uuid.uuid4().hex[:16]}"
+            content_hash = normalize_content_hash(req.text)
+            record = DeliveryRecord(
+                delivery_id=delivery_id,
+                idempotency_key=req.idempotency_key,
                 session_id=req.session_id,
-                delivery_id=existing.delivery_id,
-                decision=existing.state.value,
+                kind="text",
+                content_preview=redact_text(req.text, max_len=64),
+                content_hash=content_hash,
+                state=DeliveryState.PENDING,
+                created_at=now,
+                updated_at=now,
             )
-            return existing
+            record, created = self._store.create_delivery(record)
+            if not created:
+                self._audit.log(
+                    "send_idempotent_hit",
+                    session_id=req.session_id,
+                    delivery_id=record.delivery_id,
+                    decision=record.state.value,
+                )
+                return record
+            delivery_id = record.delivery_id
 
-        binding = self._guard.require_send(req.session_id)
-        now = int(time.time())
-        delivery_id = f"dlv_{uuid.uuid4().hex[:16]}"
-        content_hash = normalize_content_hash(req.text)
-        record = DeliveryRecord(
-            delivery_id=delivery_id,
-            idempotency_key=req.idempotency_key,
-            session_id=req.session_id,
-            kind="text",
-            content_preview=redact_text(req.text, max_len=64),
-            content_hash=content_hash,
-            state=DeliveryState.PENDING,
-            created_at=now,
-            updated_at=now,
-        )
-        self._store.create_delivery(record)
         self._audit.log(
             "send_requested",
             session_id=req.session_id,
@@ -151,6 +169,23 @@ class SerialSendQueue:
                 )
                 return
 
+            if outcome.uncertain:
+                self._audit.log(
+                    "send_result",
+                    session_id=session_id,
+                    delivery_id=delivery_id,
+                    decision="unknown",
+                    reason=outcome.error_message or outcome.error_code or "Uncertain send outcome; retry suppressed",
+                    latency_ms=(time.monotonic() - t0) * 1000,
+                )
+                await self._finalize(
+                    delivery_id,
+                    state=DeliveryState.UNKNOWN,
+                    error_code=outcome.error_code or "SEND_OUTCOME_UNKNOWN",
+                    error_message=outcome.error_message or "Send outcome uncertain; retry suppressed",
+                )
+                return
+
             if not outcome.executed:
                 await self._finalize(
                     delivery_id,
@@ -158,6 +193,13 @@ class SerialSendQueue:
                     error_code=outcome.error_code or "SEND_ABORTED",
                     error_message=outcome.error_message or "Driver aborted send before execution",
                 )
+                return
+
+            # Guard against echo race: read-side self echo may already have confirmed during SENDING.
+            current = self._store.get_delivery(delivery_id)
+            if current and current.state == DeliveryState.CONFIRMED:
+                if self._cooldown_seconds > 0:
+                    await asyncio.sleep(self._cooldown_seconds)
                 return
 
             # Driver executed UI/API send; wait for read-side self-message echo to confirm.
@@ -196,11 +238,15 @@ class SerialSendQueue:
             self._timeout_tasks.pop(delivery_id, None)
 
     async def on_self_message_echo(self, msg: NormalizedMessage) -> Optional[DeliveryRecord]:
-        """Advance matching AWAITING_ACK delivery to CONFIRMED when read-side sees our own message."""
+        """Advance matching SENDING/AWAITING_ACK delivery to CONFIRMED when read-side sees our own message."""
         if not msg.is_self:
             return None
         content_hash = normalize_content_hash(msg.content)
-        matched = self._store.match_awaiting_delivery(msg.session_id, content_hash)
+        matched = self._store.match_awaiting_delivery(
+            msg.session_id,
+            content_hash,
+            msg_timestamp=msg.timestamp,
+        )
         if not matched:
             return None
 

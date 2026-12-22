@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
+import uuid
 from typing import Any, Mapping, Optional
 
 try:
@@ -108,7 +110,8 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
             self.intent_gate = GroupIntentGate(typesafe_client=ts_client)
         self._ws_task: Optional[asyncio.Task[None]] = None
         self._stopped = False
-        self._last_seq = 0
+        self._last_seq = -1
+        self._last_metadata_refresh_mono = 0.0
         self._sessions_cache: dict[str, dict[str, Any]] = {}
         self._bot_names: list[str] = ["Hermes助手"]
         self._account_wxid: str = ""
@@ -175,8 +178,9 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
                 return False
 
         try:
-            await self.client.health()
+            health = await self.client.health()
             await self._refresh_metadata()
+            self._last_metadata_refresh_mono = time.monotonic()
         except Exception as exc:
             logger.warning("Failed to connect to Weixin Bridge Core at %s: %s", self.bridge_url, exc)
             if lock_acquired and hasattr(self, "_release_platform_lock"):
@@ -185,7 +189,8 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
             return False
 
         if not is_reconnect:
-            self._last_seq = 0
+            max_seq = health.get("max_event_seq") if isinstance(health, Mapping) else None
+            self._last_seq = int(max_seq) if isinstance(max_seq, int) and max_seq >= 0 else -1
         if self._ws_task is None or self._ws_task.done():
             self._ws_task = asyncio.create_task(self._event_loop())
         self._mark_connected()
@@ -231,14 +236,21 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         if payload.get("is_self"):
             return False
 
+        kind = str(payload.get("kind") or "text").strip().lower()
+        if kind in {"system", "recall"}:
+            return False
+
         session_id = str(payload.get("session_id") or "").strip()
         if not session_id:
             return False
         if session_id not in self._sessions_cache:
-            try:
-                await self._refresh_metadata()
-            except Exception:
-                pass
+            now_mono = time.monotonic()
+            if (now_mono - self._last_metadata_refresh_mono) >= 30.0:
+                self._last_metadata_refresh_mono = now_mono
+                try:
+                    await self._refresh_metadata()
+                except Exception:
+                    pass
 
         session_meta = self._sessions_cache.get(session_id, {})
         chat_type = str(payload.get("chat_type") or session_meta.get("chat_type") or ("group" if session_id.endswith("@chatroom") else "dm"))
@@ -246,6 +258,16 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         sender_id = str(payload.get("sender_id") or session_id)
         sender_name = str(payload.get("sender_name") or sender_id)
         text = str(payload.get("content") or "")
+        if kind != "text" and (not text.strip() or text.lstrip().startswith("<")):
+            placeholders = {
+                "image": "[图片]",
+                "voice": "[语音]",
+                "video": "[视频]",
+                "emoji": "[表情]",
+                "file": "[文件]",
+                "link": "[链接]",
+            }
+            text = placeholders.get(kind, f"[{kind}]")
         ts = int(payload.get("timestamp") or 0)
 
         bot_names = list(
@@ -299,6 +321,26 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         await self.handle_message(event)
         return True
 
+    def _send_retry_is_final(self, result: SendResult) -> bool:
+        """Prevent BasePlatformAdapter._send_with_retry from retrying or plain-falling-back UNKNOWN/non-retryable failures."""
+        return (not result.success) and (not result.retryable)
+
+    async def _send_plain_fallback(
+        self,
+        chat_id: str,
+        content: str,
+        *,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+    ) -> SendResult:
+        """Disable plain-text fallback re-send to guarantee zero duplicate UI deliveries."""
+        return SendResult(
+            success=False,
+            error="plain_fallback_disabled_for_weixin_bridge",
+            retryable=False,
+            error_kind="unknown",
+        )
+
     async def send(
         self,
         chat_id: str,
@@ -307,8 +349,9 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         metadata: Optional[Mapping[str, Any]] = None,
     ) -> SendResult:
         digest = hashlib.sha256(f"{chat_id}|{reply_to or ''}|{content}".encode("utf-8")).hexdigest()[:24]
-        turn_hint = str((metadata or {}).get("turn_id") or (metadata or {}).get("message_id") or "")
-        idem_key = f"hb_{turn_hint}_{digest}" if turn_hint else f"hb_{digest}"
+        turn_hint = str((metadata or {}).get("turn_id") or (metadata or {}).get("message_id") or "").strip()
+        nonce = turn_hint or uuid.uuid4().hex[:12]
+        idem_key = f"hb_{nonce}_{digest}"
 
         rec = await self.client.send_text(
             chat_id,
@@ -319,6 +362,8 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         )
         state = rec.get("state")
         if state == "confirmed":
+            bot_label = (self._group_bot_names.get(chat_id) or self._bot_names or ["Hermes助手"])[0]
+            self.intent_gate.record_message(chat_id, bot_label, content, int(time.time()))
             return SendResult(
                 success=True,
                 message_id=rec.get("platform_message_id") or rec.get("delivery_id"),

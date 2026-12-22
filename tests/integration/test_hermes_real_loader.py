@@ -304,6 +304,39 @@ platforms:
         self.assertEqual(res, {"success": True, "message_id": "msg_999"})
         self.assertEqual(sent, [("http://127.0.0.1:18795", "token-default", "123@chatroom", "hello default")])
 
+    async def test_real_base_adapter_send_with_retry_never_retries_or_fallbacks_unknown(self) -> None:
+        """P0-2: Real Hermes BasePlatformAdapter._send_with_retry must NEVER retry or plain-fallback UNKNOWN/FORBIDDEN."""
+        os.environ["WEIXIN_BRIDGE_URL"] = "http://127.0.0.1:18795"
+        os.environ["WEIXIN_BRIDGE_TOKEN"] = "token-default"
+
+        home = _prepare_temp_home(
+            self._tmp_root,
+            "profile_retry_guard",
+            "plugins:\n  enabled:\n    - weixin-bridge\n",
+        )
+        self._enter_home(home)
+        discover_plugins(force=True)
+
+        pcfg = PlatformConfig(enabled=True, extra={"bridge_url": "http://127.0.0.1:18795", "bridge_token": "tok"})
+        adapter = platform_registry.create_adapter("weixin_bridge", pcfg)
+
+        calls: list[tuple[str, str]] = []
+
+        class _UnknownClient:
+            async def send_text(self, session_id: str, text: str, **_kw):
+                calls.append((session_id, text))
+                return {"delivery_id": "dlv_u", "state": "unknown", "error_message": "ACK timeout"}
+
+            async def aclose(self) -> None:
+                return None
+
+        adapter.client = _UnknownClient()
+        res = await adapter._send_with_retry("123@chatroom", "不要重发", max_retries=3, base_delay=0.01)
+        self.assertFalse(res.success)
+        self.assertFalse(res.retryable)
+        self.assertEqual(len(calls), 1, f"Expected exactly 1 send attempt, got {calls}")
+        await adapter.disconnect()
+
 
 if __name__ == "__main__":
     unittest.main()

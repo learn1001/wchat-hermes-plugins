@@ -221,8 +221,9 @@ PowerShell 一键管理命令：
    - 发送前校验微信主窗口当前标题/聊天树包含 `expected_window_title`，不一致则立即中止并返回 `WINDOW_TITLE_MISMATCH`；
    - Windows 端在系统锁屏或远程桌面断开时返回 `409 DESKTOP_LOCKED` 拒绝操作 UI。
 3. **`UNKNOWN` 状态不重试**：UI 发送已触发但超过 15 秒未在读端收到回声确认时，标记为 `UNKNOWN`（`retryable=False`），绝不自动重发。
-4. **紧急停机开关（Kill Switch）**：随时可通过 `POST /v1/admin/kill-switch` 立即熔断全部出站发送。
-5. **零明文密钥与审计脱敏**：审计日志与异常上报自动脱敏 `apikey_*`、`Bearer`、`X-Bridge-Token` 等凭据。
+4. **紧急停机开关（Kill Switch）**：随时可通过 `POST /v1/admin/kill-switch` 立即熔断全部出站发送（状态持久化在 SQLite，重启后仍保持熔断）。
+5. **零明文密钥与审计脱敏**：审计日志与异常上报自动脱敏 `apikey_*`、`Bearer`、`X-Bridge-Token` 等凭据；非 `synthetic` 驱动下未配置 `BRIDGE_API_TOKEN` 默认拒绝启动（Fail-Closed）。
+6. **TypeSafe 意图门控数据隐私提示**：群聊启用 `intent_gate_enabled: true` 且配置了 `TYPESAFE_API_KEY` 时，未被 `@` 的实质性群消息及最近最多 10 条群内上下文会发送至第三方接口 `https://api.typesafe.ai/v1/systemone` 进行意图判定。对于高度敏感或涉密群聊，请在 `config/sessions.yaml` 中为该群设置 `intent_gate_enabled: false`（或不配置 `TYPESAFE_API_KEY`，此时仅显式 `@` 消息放行）。
 
 ---
 

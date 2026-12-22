@@ -92,6 +92,15 @@ cmd_doctor() {
     echo "[WARN] Hermes plugin not linked yet (run: ./scripts/install_hermes_plugin.sh)"
   fi
   [ -x "$HERMES_BIN" ] && echo "[OK] hermes CLI present ($HERMES_BIN)" || echo "[WARN] hermes CLI not found"
+  local wcb_listen
+  wcb_listen="$(lsof -nP -iTCP:5033 -sTCP:LISTEN 2>/dev/null || true)"
+  if [ -n "$wcb_listen" ]; then
+    if echo "$wcb_listen" | grep -qE '\*:5033|0\.0\.0\.0:5033'; then
+      echo "[WARN] Port 5033 is listening on 0.0.0.0/* — rebuild WeChatBridge via './scripts/mac_stack.sh build' to bind 127.0.0.1 only"
+    else
+      echo "[OK] Port 5033 bound to loopback only"
+    fi
+  fi
 }
 
 start_pid() {
@@ -134,9 +143,10 @@ cmd_start() {
     echo "ERROR: $WEFLOW_DIR/.env is required for real macOS mode (DB_PATH, DECRYPT_KEY, MY_WXID)." >&2
     exit 1
   fi
+  local wcb_token="${WECHATBRIDGE_API_TOKEN:-${BRIDGE_API_TOKEN:-}}"
   start_pid "weflow" bash -c "cd '$WEFLOW_DIR' && exec node dist/index.js"
-  start_pid "wechatbridge" env WECHATBRIDGE_CONFIG_FILE="$WCB_LOCAL_CFG" "$WCB_BIN"
-  start_pid "bridge_core" env WCHAT_DRIVER_TYPE=macos "$WCHAT_ROOT/.venv/bin/python" -m bridge_core
+  start_pid "wechatbridge" env WECHATBRIDGE_CONFIG_FILE="$WCB_LOCAL_CFG" WECHATBRIDGE_API_TOKEN="$wcb_token" "$WCB_BIN"
+  start_pid "bridge_core" env WCHAT_DRIVER_TYPE=macos WECHATBRIDGE_API_TOKEN="$wcb_token" "$WCHAT_ROOT/.venv/bin/python" -m bridge_core
 
   echo "Waiting for Bridge Core health..."
   for _ in $(seq 1 30); do

@@ -355,3 +355,61 @@ async def test_adapter_resolves_dynamic_group_nickname_and_ignores_broken_proxy(
 
     await gate.aclose()
     await b_client.aclose()
+
+
+async def test_adapter_filters_system_recall_records_own_reply_and_distinct_send_keys() -> None:
+    sent_keys: list[str] = []
+
+    def bridge_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/account":
+            return httpx.Response(200, json={"wxid": "wxid_bot", "display_name": "Hermes助手", "aliases": ["小赫"]})
+        if request.url.path == "/v1/sessions":
+            return httpx.Response(
+                200,
+                json={"sessions": [{"session_id": "123@chatroom", "chat_type": "group", "display_name": "研发群"}]},
+            )
+        if request.url.path.endswith("/members"):
+            return httpx.Response(200, json={"members": []})
+        if request.url.path.endswith("/messages"):
+            return httpx.Response(200, json={"messages": []})
+        if request.url.path == "/v1/messages/send-text":
+            body = json.loads(request.content.decode("utf-8"))
+            sent_keys.append(body["idempotency_key"])
+            return httpx.Response(200, json={"delivery_id": f"dlv_{len(sent_keys)}", "state": "confirmed", "platform_message_id": f"svr_{len(sent_keys)}"})
+        return httpx.Response(404)
+
+    b_client = BridgeClient(base_url="http://127.0.0.1:18790", token="secret_tok", transport=httpx.MockTransport(bridge_handler))
+    # P2-4: token must NOT be placed in ws_url query string
+    assert "secret_tok" not in b_client.ws_url()
+
+    gate = GroupIntentGate(typesafe_client=TypeSafeIntentClient(api_key="k", transport=httpx.MockTransport(lambda _r: httpx.Response(503))))
+    adapter = WeixinBridgeAdapter(PlatformConfig(), bridge_client=b_client, intent_gate=gate)
+    await adapter._refresh_metadata()
+
+    now = int(time.time())
+    # P1-3: system and recall events are ignored
+    assert await adapter.process_bridge_message({"session_id": "123@chatroom", "kind": "system", "content": "张三加入了群聊", "timestamp": now}) is False
+    assert await adapter.process_bridge_message({"session_id": "123@chatroom", "kind": "recall", "content": "张三撤回了一条消息", "timestamp": now}) is False
+    assert adapter.handled_events == []
+
+    # P0-5: identical text sent twice without turn_id uses distinct idempotency keys
+    r1 = await adapter.send("123@chatroom", "好的")
+    r2 = await adapter.send("123@chatroom", "好的")
+    assert r1.success is True and r2.success is True
+    assert len(sent_keys) == 2 and sent_keys[0] != sent_keys[1]
+
+    # P1-4: confirmed bot replies are recorded into intent_gate context for follow-up turns
+    ctx = gate._format_channel_context("123@chatroom", "研发群", int(time.time()))
+    assert ctx is not None and "Hermes助手: 好的" in ctx
+
+    # P0-2: _send_retry_is_final and _send_plain_fallback never re-send
+    from gateway.platforms.base import SendResult
+
+    assert adapter._send_retry_is_final(SendResult(success=False, retryable=False, error_kind="unknown")) is True
+    assert adapter._send_retry_is_final(SendResult(success=False, retryable=True, error_kind="transient")) is False
+    fb = await adapter._send_plain_fallback("123@chatroom", "fallback")
+    assert fb.success is False and fb.retryable is False
+    assert len(sent_keys) == 2
+
+    await gate.aclose()
+    await b_client.aclose()

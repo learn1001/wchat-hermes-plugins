@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 
 from bridge_core.audit import AuditLogger
@@ -10,6 +11,7 @@ from bridge_core.guard import BridgeGuard
 from bridge_core.models import (
     ChatType,
     DeliveryState,
+    DriverSendOutcome,
     NormalizedMessage,
     SendTextRequest,
     SessionBinding,
@@ -97,6 +99,102 @@ async def test_send_queue_aborts_on_window_mismatch(tmp_path: Path) -> None:
     rec = await queue.submit_text(req, wait_ack=True, wait_timeout=1.0)
     assert rec.state == DeliveryState.FAILED
     assert rec.error_code == "WINDOW_TITLE_MISMATCH"
+
+    # P0-5: Pre-execution FAILED delivery can be retried with the same idempotency_key once fixed
+    driver.set_active_window_title("测试群")
+    rec_retry = await queue.submit_text(req, wait_ack=True, wait_timeout=2.0)
+    assert rec_retry.delivery_id == rec.delivery_id
+    assert rec_retry.state == DeliveryState.CONFIRMED
+
+    await queue.shutdown()
+    store.close()
+
+
+async def test_send_queue_uncertain_outcome_becomes_unknown_and_never_retries(tmp_path: Path) -> None:
+    store, _guard, driver, queue, on_msg = _setup_queue(tmp_path, ack_timeout=1.0)
+    await driver.subscribe_events(on_msg)
+
+    calls = 0
+
+    async def _uncertain_send(session_id, search_target, expected_window_title, text):
+        nonlocal calls
+        calls += 1
+        return DriverSendOutcome(
+            executed=False,
+            uncertain=True,
+            retryable=False,
+            error_code="WECHATBRIDGE_TIMEOUT_UNKNOWN",
+            error_message="read timeout after connect",
+        )
+
+    driver.verify_and_send_text = _uncertain_send  # type: ignore[method-assign]
+    req = SendTextRequest(session_id="123@chatroom", text="超时不确定", idempotency_key="idem_uncertain")
+    rec = await queue.submit_text(req, wait_ack=True, wait_timeout=2.0)
+    assert rec.state == DeliveryState.UNKNOWN
+    assert rec.error_code == "WECHATBRIDGE_TIMEOUT_UNKNOWN"
+    assert calls == 1
+
+    # Re-submitting same idempotency_key MUST NOT retry an UNKNOWN delivery
+    rec2 = await queue.submit_text(req, wait_ack=True, wait_timeout=1.0)
+    assert rec2.state == DeliveryState.UNKNOWN
+    assert calls == 1
+
+    await queue.shutdown()
+    store.close()
+
+
+async def test_send_queue_echo_during_sending_and_stale_echo_rejection(tmp_path: Path) -> None:
+    store, _guard, driver, queue, on_msg = _setup_queue(tmp_path, ack_timeout=0.35)
+    await driver.subscribe_events(on_msg)
+
+    # P1-5: Echo arrives while verify_and_send_text is still executing (delivery state == SENDING)
+    async def _send_with_inline_echo(session_id, search_target, expected_window_title, text):
+        await on_msg(
+            NormalizedMessage(
+                session_id=session_id,
+                chat_type=ChatType.GROUP,
+                platform_message_id="svr_inline_1",
+                sort_seq=int(time.time()) * 1000,
+                timestamp=int(time.time()),
+                sender_id=driver.my_wxid,
+                is_self=True,
+                content=text,
+            )
+        )
+        return DriverSendOutcome(executed=True)
+
+    driver.verify_and_send_text = _send_with_inline_echo  # type: ignore[method-assign]
+    rec = await queue.submit_text(
+        SendTextRequest(session_id="123@chatroom", text="早到回声", idempotency_key="idem_inline"),
+        wait_ack=True,
+        wait_timeout=2.0,
+    )
+    assert rec.state == DeliveryState.CONFIRMED
+    assert rec.platform_message_id == "svr_inline_1"
+
+    # P1-6: Stale echo (timestamp far in the past) must NOT falsely confirm a fresh delivery
+    async def _send_with_stale_echo(session_id, search_target, expected_window_title, text):
+        await on_msg(
+            NormalizedMessage(
+                session_id=session_id,
+                chat_type=ChatType.GROUP,
+                platform_message_id="svr_stale_1",
+                sort_seq=1700000000000,
+                timestamp=1700000000,
+                sender_id=driver.my_wxid,
+                is_self=True,
+                content=text,
+            )
+        )
+        return DriverSendOutcome(executed=True)
+
+    driver.verify_and_send_text = _send_with_stale_echo  # type: ignore[method-assign]
+    rec_stale = await queue.submit_text(
+        SendTextRequest(session_id="123@chatroom", text="过期回声", idempotency_key="idem_stale"),
+        wait_ack=True,
+        wait_timeout=2.0,
+    )
+    assert rec_stale.state == DeliveryState.UNKNOWN
 
     await queue.shutdown()
     store.close()

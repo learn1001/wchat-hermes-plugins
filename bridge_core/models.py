@@ -122,6 +122,7 @@ class DeliveryRecord(BaseModel):
 
 class DriverSendOutcome(BaseModel):
     executed: bool
+    uncertain: bool = False
     retryable: bool = False
     error_code: Optional[str] = None
     error_message: Optional[str] = None

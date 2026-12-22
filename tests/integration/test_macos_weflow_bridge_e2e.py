@@ -22,7 +22,9 @@ from bridge_core.app import create_app
 from bridge_core.config import BridgeConfig, DriverConfig, MacOSDriverConfig, SendPolicyConfig, ServerConfig
 from bridge_core.models import ChatType, SessionBinding
 
-WEFLOW_DIR = Path("/Users/borg/Documents/work/hermes/mac-baseline/weflow-api-cli-public")
+WEFLOW_DIR = Path(
+    os.getenv("WEFLOW_DIR") or (Path(__file__).resolve().parents[3] / "mac-baseline" / "weflow-api-cli-public")
+)
 
 
 def _free_port() -> int:

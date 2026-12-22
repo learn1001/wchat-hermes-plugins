@@ -5,7 +5,13 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from windows_sender.backend import DesktopState, _com_thread_scope, _with_com_thread
+from windows_sender.backend import (
+    DesktopState,
+    _com_thread_scope,
+    _matches_chat_header_title,
+    _verify_title_in_uia_tree,
+    _with_com_thread,
+)
 from windows_sender.server import create_sender_app
 
 
@@ -154,3 +160,77 @@ def test_win_stack_ps1_avoids_powershell_automatic_args_param() -> None:
     assert "[string]$ReadBackend" in content
     assert "[string]$WeFlowExe" in content
     assert "[string]$ChatlogExe" in content
+
+
+def test_windows_header_title_verification_blocks_sidebar_searchbox_and_substring() -> None:
+    # P0-1: exact title or exact + member count only; NEVER substring
+    assert _matches_chat_header_title("测试群", "测试群") is True
+    assert _matches_chat_header_title("测试群(12)", "测试群") is True
+    assert _matches_chat_header_title("测试群（8）", "测试群") is True
+    assert _matches_chat_header_title("测试群2", "测试群") is False
+    assert _matches_chat_header_title("我的测试群", "测试群") is False
+    assert _matches_chat_header_title("测试群", "") is False
+
+    class _Rect:
+        def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+            self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+    class _Ctrl:
+        def __init__(self, name: str, ctrl_type: str, rect: _Rect, children=None) -> None:
+            self.Name = name
+            self.ControlTypeName = ctrl_type
+            self.BoundingRectangle = rect
+            self._children = children or []
+
+        def GetChildren(self):
+            return self._children
+
+    # Target name appears in sidebar, search EditControl, and chat body — real header is a different chat!
+    wrong_chat_window = _Ctrl(
+        "微信",
+        "WindowControl",
+        _Rect(0, 0, 1000, 700),
+        children=[
+            _Ctrl("测试群", "ListItemControl", _Rect(60, 80, 220, 120)),   # left sidebar (<25% width)
+            _Ctrl("测试群", "EditControl", _Rect(350, 30, 600, 60)),       # search/edit box (excluded type)
+            _Ctrl("测试群", "TextControl", _Rect(350, 300, 600, 340)),     # message bubble in body (>140px)
+            _Ctrl("老板私聊", "TextControl", _Rect(350, 25, 600, 65)),     # actual header
+        ],
+    )
+    assert _verify_title_in_uia_tree(wrong_chat_window, "测试群") is False
+
+    # Right-top header matches exact title + group member count -> True
+    right_chat_window = _Ctrl(
+        "微信",
+        "WindowControl",
+        _Rect(0, 0, 1000, 700),
+        children=[
+            _Ctrl("测试群(15)", "TextControl", _Rect(350, 25, 600, 65)),
+        ],
+    )
+    assert _verify_title_in_uia_tree(right_chat_window, "测试群") is True
+
+
+def test_windows_sender_requires_expected_title_and_returns_unknown_on_post_paste_error() -> None:
+    backend = FakeDesktopBackend()
+    app = create_sender_app(backend, require_expected_title=True)
+    with TestClient(app) as client:
+        # P1-8: missing expectedWindowTitle rejected with 400
+        r_req = client.post("/send", json={"target": "Windows测试群", "text": "未传标题"})
+        assert r_req.status_code == 400
+        assert r_req.json()["error_code"] == "EXPECTED_TITLE_REQUIRED"
+        assert backend.pasted_texts == []
+
+        # P0-6: post-paste error returns 500 with executed=None & UI_STATE_UNKNOWN
+        def _boom(_text: str) -> None:
+            raise RuntimeError("SendKeys interrupted after Ctrl+V")
+
+        backend.paste_and_send_text = _boom  # type: ignore[method-assign]
+        r_unk = client.post(
+            "/send",
+            json={"target": "Windows测试群", "text": "粘贴中断", "expectedWindowTitle": "Windows测试群"},
+        )
+        assert r_unk.status_code == 500
+        body = r_unk.json()
+        assert body["executed"] is None
+        assert body["error_code"] == "UI_STATE_UNKNOWN"

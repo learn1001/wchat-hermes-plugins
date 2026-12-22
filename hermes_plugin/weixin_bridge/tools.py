@@ -9,6 +9,14 @@ from .bridge_client import BridgeClient
 from .config_scope import resolve_bridge_connection
 
 
+def _clamp_int(raw: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        val = int(raw) if raw is not None else default
+    except (TypeError, ValueError):
+        val = default
+    return max(lo, min(hi, val))
+
+
 def register_tools(ctx: Any, client_factory: Optional[Callable[[], BridgeClient]] = None) -> None:
     """Register read-only WeChat Bridge query tools scoped to the weixin_bridge platform."""
 
@@ -28,7 +36,7 @@ def register_tools(ctx: Any, client_factory: Optional[Callable[[], BridgeClient]
         try:
             sessions = await client.list_sessions(
                 keyword=str(args.get("keyword") or ""),
-                limit=int(args.get("limit") or 50),
+                limit=_clamp_int(args.get("limit"), 50, 1, 200),
             )
             return json.dumps({"count": len(sessions), "sessions": sessions}, ensure_ascii=False)
         finally:
@@ -45,8 +53,8 @@ def register_tools(ctx: Any, client_factory: Optional[Callable[[], BridgeClient]
         try:
             msgs = await client.get_messages(
                 session_id,
-                limit=int(args.get("limit") or 30),
-                offset=int(args.get("offset") or 0),
+                limit=_clamp_int(args.get("limit"), 30, 1, 200),
+                offset=_clamp_int(args.get("offset"), 0, 0, 100000),
                 keyword=str(args.get("keyword") or ""),
             )
             return json.dumps({"session_id": session_id, "count": len(msgs), "messages": msgs}, ensure_ascii=False)

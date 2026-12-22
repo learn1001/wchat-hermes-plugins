@@ -51,6 +51,13 @@ class BridgeStore:
                     last_server_id TEXT NOT NULL DEFAULT '',
                     last_sort_seq INTEGER NOT NULL DEFAULT 0,
                     last_timestamp INTEGER NOT NULL DEFAULT 0,
+                    seed_timestamp INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS bridge_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
                     updated_at INTEGER NOT NULL
                 );
 
@@ -86,15 +93,43 @@ class BridgeStore:
                 """
             )
             self._conn.commit()
+            cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(session_cursors)").fetchall()
+            }
+            if "seed_timestamp" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE session_cursors ADD COLUMN seed_timestamp INTEGER NOT NULL DEFAULT 0"
+                )
+                self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
+    def get_state(self, key: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value_json FROM bridge_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+            return json.loads(row["value_json"]) if row else None
+
+    def set_state(self, key: str, value: dict[str, Any]) -> None:
+        now = int(time.time())
+        payload = json.dumps(value, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO bridge_state (key, value_json, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                (key, payload, now),
+            )
+            self._conn.commit()
+
     def get_cursor(self, session_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT session_id, last_server_id, last_sort_seq, last_timestamp, updated_at "
+                "SELECT session_id, last_server_id, last_sort_seq, last_timestamp, seed_timestamp, updated_at "
                 "FROM session_cursors WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
@@ -112,9 +147,9 @@ class BridgeStore:
             if existing:
                 return False
             self._conn.execute(
-                "INSERT INTO session_cursors (session_id, last_server_id, last_sort_seq, last_timestamp, updated_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (msg.session_id, msg.platform_message_id or "", msg.sort_seq, msg.timestamp, now),
+                "INSERT INTO session_cursors (session_id, last_server_id, last_sort_seq, last_timestamp, seed_timestamp, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (msg.session_id, msg.platform_message_id or "", msg.sort_seq, msg.timestamp, msg.timestamp, now),
             )
             self._conn.execute(
                 "INSERT OR IGNORE INTO seen_messages (dedup_key, session_id, seen_at) VALUES (?, ?, ?)",
@@ -123,14 +158,17 @@ class BridgeStore:
             self._conn.commit()
             return True
 
-    def accept_inbound_message(self, msg: NormalizedMessage) -> bool:
-        """Check cursor/dedup constraints and advance cursor if the message is genuinely new.
+    def accept_inbound_message(self, msg: NormalizedMessage, *, out_of_order_window_seconds: int = 60) -> bool:
+        """Check dedup & boundary cursor constraints and advance cursor if the message is new.
 
-        Explicitly rejects boundary messages re-emitted after upstream restart when
-        timestamp/sort_seq/server_id are not strictly newer than the persisted cursor.
+        - Primary dedup is ``seen_messages`` (server ID / fallback key), preventing restart replay
+          while allowing multiple distinct messages within the same second and minor out-of-order delivery.
+        - Messages strictly older than ``seed_timestamp`` (or older than the cursor minus the
+          out-of-order jitter window) are rejected (except RECALL).
         """
         dedup_key = make_dedup_key(msg)
         now = int(time.time())
+        has_real_svr = bool((msg.platform_message_id or "").strip() and (msg.platform_message_id or "").strip() != "0")
         with self._lock:
             seen = self._conn.execute(
                 "SELECT 1 FROM seen_messages WHERE dedup_key = ?",
@@ -140,21 +178,26 @@ class BridgeStore:
                 return False
 
             cursor = self._conn.execute(
-                "SELECT last_server_id, last_sort_seq, last_timestamp FROM session_cursors WHERE session_id = ?",
+                "SELECT last_server_id, last_sort_seq, last_timestamp, seed_timestamp FROM session_cursors WHERE session_id = ?",
                 (msg.session_id,),
             ).fetchone()
             if cursor and msg.kind != MessageKind.RECALL:
                 c_ts = int(cursor["last_timestamp"] or 0)
                 c_seq = int(cursor["last_sort_seq"] or 0)
                 c_svr = str(cursor["last_server_id"] or "")
-                if msg.platform_message_id and c_svr and msg.platform_message_id == c_svr:
+                seed_ts = int(cursor["seed_timestamp"] or 0)
+                if has_real_svr and c_svr and msg.platform_message_id == c_svr:
                     return False
-                if msg.timestamp < c_ts:
+                if seed_ts > 0 and msg.timestamp < seed_ts:
                     return False
-                if msg.timestamp == c_ts and c_seq > 0 and msg.sort_seq <= c_seq:
-                    return False
-                if msg.timestamp == c_ts and c_seq == 0 and c_svr:
-                    return False
+                if has_real_svr:
+                    if c_ts > 0 and msg.timestamp < (c_ts - out_of_order_window_seconds):
+                        return False
+                else:
+                    if msg.timestamp < c_ts:
+                        return False
+                    if msg.timestamp == c_ts and c_seq > 0 and msg.sort_seq <= c_seq:
+                        return False
 
             self._conn.execute(
                 "INSERT OR IGNORE INTO seen_messages (dedup_key, session_id, seen_at) VALUES (?, ?, ?)",
@@ -162,14 +205,20 @@ class BridgeStore:
             )
             if cursor is None:
                 self._conn.execute(
-                    "INSERT INTO session_cursors (session_id, last_server_id, last_sort_seq, last_timestamp, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (msg.session_id, msg.platform_message_id or "", msg.sort_seq, msg.timestamp, now),
+                    "INSERT INTO session_cursors (session_id, last_server_id, last_sort_seq, last_timestamp, seed_timestamp, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (msg.session_id, msg.platform_message_id or "", msg.sort_seq, msg.timestamp, 0, now),
                 )
             else:
-                new_ts = max(int(cursor["last_timestamp"] or 0), msg.timestamp)
-                new_seq = msg.sort_seq if msg.timestamp >= int(cursor["last_timestamp"] or 0) else int(cursor["last_sort_seq"] or 0)
-                new_svr = msg.platform_message_id or str(cursor["last_server_id"] or "")
+                prev_ts = int(cursor["last_timestamp"] or 0)
+                prev_seq = int(cursor["last_sort_seq"] or 0)
+                new_ts = max(prev_ts, msg.timestamp)
+                new_seq = max(prev_seq, msg.sort_seq) if msg.timestamp >= prev_ts else prev_seq
+                new_svr = (
+                    (msg.platform_message_id or str(cursor["last_server_id"] or ""))
+                    if msg.timestamp >= prev_ts
+                    else str(cursor["last_server_id"] or "")
+                )
                 self._conn.execute(
                     "UPDATE session_cursors SET last_server_id = ?, last_sort_seq = ?, last_timestamp = ?, updated_at = ? "
                     "WHERE session_id = ?",
@@ -194,30 +243,61 @@ class BridgeStore:
             ).fetchone()
             return self._row_to_delivery(row) if row else None
 
-    def create_delivery(self, record: DeliveryRecord) -> DeliveryRecord:
+    def create_delivery(self, record: DeliveryRecord) -> tuple[DeliveryRecord, bool]:
+        """Insert a new delivery atomically; returns ``(record, created)``.
+
+        On concurrent same-``idempotency_key`` insert, returns ``(existing, False)`` instead of raising.
+        """
         with self._lock:
-            self._conn.execute(
-                "INSERT INTO deliveries ("
-                "delivery_id, idempotency_key, session_id, kind, content_preview, content_hash, "
-                "state, platform_message_id, error_code, error_message, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    record.delivery_id,
-                    record.idempotency_key,
-                    record.session_id,
-                    record.kind,
-                    record.content_preview,
-                    record.content_hash,
-                    record.state.value,
-                    record.platform_message_id,
-                    record.error_code,
-                    record.error_message,
-                    record.created_at,
-                    record.updated_at,
-                ),
+            try:
+                self._conn.execute(
+                    "INSERT INTO deliveries ("
+                    "delivery_id, idempotency_key, session_id, kind, content_preview, content_hash, "
+                    "state, platform_message_id, error_code, error_message, created_at, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        record.delivery_id,
+                        record.idempotency_key,
+                        record.session_id,
+                        record.kind,
+                        record.content_preview,
+                        record.content_hash,
+                        record.state.value,
+                        record.platform_message_id,
+                        record.error_code,
+                        record.error_message,
+                        record.created_at,
+                        record.updated_at,
+                    ),
+                )
+                self._conn.commit()
+                return record, True
+            except sqlite3.IntegrityError:
+                row = self._conn.execute(
+                    "SELECT * FROM deliveries WHERE idempotency_key = ?",
+                    (record.idempotency_key,),
+                ).fetchone()
+                if row is None:
+                    raise
+                return self._row_to_delivery(row), False
+
+    def reset_failed_delivery(self, delivery_id: str) -> Optional[DeliveryRecord]:
+        """Transition a pre-execution FAILED delivery back to PENDING so a transient retry can run."""
+        now = int(time.time())
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE deliveries SET state = ?, error_code = NULL, error_message = NULL, created_at = ?, updated_at = ? "
+                "WHERE delivery_id = ? AND state = ?",
+                (DeliveryState.PENDING.value, now, now, delivery_id, DeliveryState.FAILED.value),
             )
             self._conn.commit()
-            return record
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM deliveries WHERE delivery_id = ?",
+                (delivery_id,),
+            ).fetchone()
+            return self._row_to_delivery(row) if row else None
 
     def update_delivery(
         self,
@@ -242,15 +322,53 @@ class BridgeStore:
             ).fetchone()
             return self._row_to_delivery(row) if row else None
 
-    def match_awaiting_delivery(self, session_id: str, content_hash: str) -> Optional[DeliveryRecord]:
-        """Find the oldest AWAITING_ACK delivery matching a self-message echo."""
+    def match_awaiting_delivery(
+        self,
+        session_id: str,
+        content_hash: str,
+        *,
+        msg_timestamp: Optional[int] = None,
+        max_skew_seconds: int = 30,
+    ) -> Optional[DeliveryRecord]:
+        """Find the oldest SENDING or AWAITING_ACK delivery matching a self-message echo within time window."""
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM deliveries WHERE session_id = ? AND state = ? AND content_hash = ? "
-                "ORDER BY created_at ASC LIMIT 1",
-                (session_id, DeliveryState.AWAITING_ACK.value, content_hash),
-            ).fetchone()
-            return self._row_to_delivery(row) if row else None
+            rows = self._conn.execute(
+                "SELECT * FROM deliveries WHERE session_id = ? AND state IN (?, ?) AND content_hash = ? "
+                "ORDER BY created_at ASC",
+                (session_id, DeliveryState.SENDING.value, DeliveryState.AWAITING_ACK.value, content_hash),
+            ).fetchall()
+            for row in rows:
+                created_at = int(row["created_at"])
+                if msg_timestamp and msg_timestamp > 0:
+                    if abs(msg_timestamp - created_at) > max_skew_seconds:
+                        continue
+                return self._row_to_delivery(row)
+            return None
+
+    def get_max_event_seq(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log").fetchone()
+            return int(row["max_seq"]) if row else 0
+
+    def prune_old_records(
+        self,
+        *,
+        seen_ttl_seconds: int = 7 * 86400,
+        delivery_ttl_seconds: int = 30 * 86400,
+        max_events: int = 10000,
+    ) -> None:
+        now = int(time.time())
+        with self._lock:
+            self._conn.execute("DELETE FROM seen_messages WHERE seen_at < ?", (now - seen_ttl_seconds,))
+            self._conn.execute(
+                "DELETE FROM deliveries WHERE state IN (?, ?) AND updated_at < ?",
+                (DeliveryState.CONFIRMED.value, DeliveryState.FAILED.value, now - delivery_ttl_seconds),
+            )
+            self._conn.execute(
+                "DELETE FROM event_log WHERE seq NOT IN (SELECT seq FROM event_log ORDER BY seq DESC LIMIT ?)",
+                (max_events,),
+            )
+            self._conn.commit()
 
     def append_event(self, event_type: str, payload: dict[str, Any], occurred_at: Optional[int] = None) -> BridgeEvent:
         ts = occurred_at or int(time.time())

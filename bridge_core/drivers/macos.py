@@ -34,6 +34,7 @@ class MacOSDriver:
         weflow_http_url: str,
         weflow_ws_url: str,
         wechatbridge_url: str,
+        wechatbridge_token: str = "",
         my_wxid: str,
         display_name: str = "Hermes助手",
         aliases: Optional[list[str]] = None,
@@ -43,6 +44,7 @@ class MacOSDriver:
         self.weflow_http_url = weflow_http_url.rstrip("/")
         self.weflow_ws_url = weflow_ws_url
         self.wechatbridge_url = wechatbridge_url.rstrip("/")
+        self.wechatbridge_token = wechatbridge_token.strip()
         self.my_wxid = my_wxid
         self.display_name = display_name
         self.aliases = aliases or [display_name]
@@ -180,23 +182,43 @@ class MacOSDriver:
         }
         if expected_window_title and self.window_title_strict:
             payload["expectedWindowTitle"] = expected_window_title
+        headers = {"X-Sender-Token": self.wechatbridge_token} if self.wechatbridge_token else {}
         try:
             resp = await self._http.post(
                 f"{self.wechatbridge_url}",
                 json=payload,
+                headers=headers,
                 timeout=httpx.Timeout(15.0, connect=3.0),
             )
-        except httpx.RequestError as exc:
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             return DriverSendOutcome(
                 executed=False,
                 retryable=True,
                 error_code="WECHATBRIDGE_UNREACHABLE",
                 error_message=str(exc),
             )
+        except httpx.RequestError as exc:
+            # Connection succeeded; timeout/broken pipe may occur AFTER keystrokes were sent.
+            return DriverSendOutcome(
+                executed=False,
+                uncertain=True,
+                retryable=False,
+                error_code="WECHATBRIDGE_TIMEOUT_UNKNOWN",
+                error_message=str(exc),
+            )
 
         body = resp.text.strip()
         if resp.status_code == 200 and body.startswith("OK"):
             return DriverSendOutcome(executed=True)
+
+        if resp.status_code >= 500:
+            return DriverSendOutcome(
+                executed=False,
+                uncertain=True,
+                retryable=False,
+                error_code="WECHATBRIDGE_SERVER_UNKNOWN",
+                error_message=body[:240],
+            )
 
         if "WINDOW_TITLE_MISMATCH" in body:
             err_code = "WINDOW_TITLE_MISMATCH"

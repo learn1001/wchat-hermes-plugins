@@ -144,13 +144,14 @@ async def test_windows_driver_weflow_and_sender_status_machine(tmp_path: Path) -
             )
         )
         await asyncio.sleep(0.05)
+        now_ts = int(time.time())
         await runtime.handle_driver_message(
             NormalizedMessage(
                 session_id=room_id,
                 chat_type=ChatType.GROUP,
                 platform_message_id="svr_echo_1",
-                sort_seq=1700000200000,
-                timestamp=1700000200,
+                sort_seq=now_ts * 1000,
+                timestamp=now_ts,
                 sender_id=my_wxid,
                 is_self=True,
                 content="成功回流",
@@ -410,3 +411,82 @@ async def test_windows_driver_weflow_token_health_fallback_and_http_polling(tmp_
     cfg = load_bridge_config(bridge_yaml=bridge_yaml, sessions_yaml=sessions_yaml, env_file=env_file)
     assert cfg.driver.windows.weflow_token == "env_wf_tok"
     assert cfg.driver.windows.read_backend == "chatlog"
+
+
+async def test_windows_driver_timeout_is_uncertain_and_poll_uses_svr_id() -> None:
+    room_id = "777@chatroom"
+    mode = {"send": "read_timeout", "poll": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith("http://sender.local/send"):
+            if mode["send"] == "read_timeout":
+                raise httpx.ReadTimeout("read timed out after paste", request=request)
+            if mode["send"] == "connect_error":
+                raise httpx.ConnectError("connection refused", request=request)
+            return httpx.Response(500, json={"executed": None, "error_code": "UI_STATE_UNKNOWN", "detail": "boom"})
+        if url.startswith("http://weflow.local/api/v1/messages"):
+            if mode["poll"] == 0:
+                return httpx.Response(
+                    200,
+                    json={
+                        "members": [],
+                        "messages": [
+                            {"sender": "wxid_a", "timestamp": 1700002000, "type": 0, "content": "base", "platformMessageId": "m0"}
+                        ],
+                    },
+                )
+            # Two new messages in the exact same second; second poll reverses array order
+            items = [
+                {"sender": "wxid_a", "timestamp": 1700002000, "type": 0, "content": "base", "platformMessageId": "m0"},
+                {"sender": "wxid_a", "timestamp": 1700002005, "type": 0, "content": "同秒A", "platformMessageId": "m1"},
+                {"sender": "wxid_a", "timestamp": 1700002005, "type": 0, "content": "同秒B", "platformMessageId": "m2"},
+            ]
+            if mode["poll"] == 2:
+                items = [items[0], items[2], items[1]]
+            return httpx.Response(200, json={"members": [], "messages": items})
+        return httpx.Response(200, json={})
+
+    driver = WindowsDriver(
+        read_backend="weflow",
+        weflow_http_url="http://weflow.local",
+        sender_url="http://sender.local",
+        subscribed_sessions=[room_id],
+        http_transport=httpx.MockTransport(handler),
+    )
+
+    # P0-6: ReadTimeout -> uncertain=True, retryable=False
+    out_timeout = await driver.verify_and_send_text(room_id, "群", "群", "hi")
+    assert out_timeout.executed is False
+    assert out_timeout.uncertain is True
+    assert out_timeout.retryable is False
+
+    # ConnectError -> executed=False, uncertain=False, retryable=True
+    mode["send"] = "connect_error"
+    out_conn = await driver.verify_and_send_text(room_id, "群", "群", "hi")
+    assert out_conn.executed is False
+    assert out_conn.uncertain is False
+    assert out_conn.retryable is True
+
+    # 500 UI_STATE_UNKNOWN -> uncertain=True, retryable=False
+    mode["send"] = "server_unknown"
+    out_500 = await driver.verify_and_send_text(room_id, "群", "群", "hi")
+    assert out_500.executed is False
+    assert out_500.uncertain is True
+    assert out_500.retryable is False
+
+    # P1-7: Same-second polling by platform_message_id emits m1 & m2 once even if order shifts
+    received: list[str] = []
+
+    async def _on_msg(m: NormalizedMessage) -> None:
+        received.append(m.platform_message_id)
+
+    await driver.poll_weflow_once(_on_msg)
+    assert received == []
+    mode["poll"] = 1
+    await driver.poll_weflow_once(_on_msg)
+    assert sorted(received) == ["m1", "m2"]
+    mode["poll"] = 2
+    await driver.poll_weflow_once(_on_msg)
+    assert len(received) == 2
+    await driver._http.aclose()

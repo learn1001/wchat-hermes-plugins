@@ -35,12 +35,9 @@ class BridgeClient:
     async def aclose(self) -> None:
         await self._http.aclose()
 
-    def ws_url(self, after_seq: int = 0) -> str:
+    def ws_url(self, after_seq: int = -1) -> str:
         ws_base = self.base_url.replace("https://", "wss://").replace("http://", "ws://")
-        url = f"{ws_base}/v1/events?after_seq={after_seq}"
-        if self.token:
-            url += f"&token={self.token}"
-        return url
+        return f"{ws_base}/v1/events?after_seq={after_seq}"
 
     async def health(self) -> dict[str, Any]:
         resp = await self._http.get("/v1/health")
@@ -111,8 +108,10 @@ class BridgeClient:
             }
         return resp.json()
 
-    async def iter_events(self, after_seq: int = 0) -> AsyncIterator[dict[str, Any]]:
+    async def iter_events(self, after_seq: int = -1) -> AsyncIterator[dict[str, Any]]:
         ws_kwargs: dict[str, Any] = {"ping_interval": 20, "ping_timeout": 10}
+        if self.token:
+            ws_kwargs["additional_headers"] = {"X-Bridge-Token": self.token}
         if not self._http.trust_env:
             ws_kwargs["proxy"] = None
         async with websockets.connect(self.ws_url(after_seq=after_seq), **ws_kwargs) as ws:

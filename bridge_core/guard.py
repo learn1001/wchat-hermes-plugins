@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from bridge_core.models import SessionBinding
 
@@ -26,11 +26,18 @@ class BridgeGuard:
         sessions: list[SessionBinding],
         *,
         allow_file_roots: Optional[list[str]] = None,
+        store: Optional[Any] = None,
     ) -> None:
         self._sessions: dict[str, SessionBinding] = {s.session_id: s for s in sessions}
         self._allow_file_roots = [Path(r).resolve() for r in (allow_file_roots or []) if r]
+        self._store = store
         self._kill_switch_active = False
         self._kill_switch_reason = ""
+        if self._store is not None:
+            saved = self._store.get_state("kill_switch")
+            if isinstance(saved, dict):
+                self._kill_switch_active = bool(saved.get("active", False))
+                self._kill_switch_reason = str(saved.get("reason") or "").strip()
 
     @property
     def kill_switch_active(self) -> bool:
@@ -43,6 +50,8 @@ class BridgeGuard:
     def set_kill_switch(self, active: bool, reason: str = "") -> None:
         self._kill_switch_active = active
         self._kill_switch_reason = reason.strip()
+        if self._store is not None:
+            self._store.set_state("kill_switch", {"active": self._kill_switch_active, "reason": self._kill_switch_reason})
 
     def list_bindings(self) -> list[SessionBinding]:
         return list(self._sessions.values())

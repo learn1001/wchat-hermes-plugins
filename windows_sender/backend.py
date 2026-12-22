@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import re
 import sys
 import threading
 import time
@@ -14,6 +15,84 @@ from typing import Any, Iterator, Optional, Protocol
 _S_OK = 0
 _S_FALSE = 1
 _RPC_E_CHANGED_MODE = 0x80010106
+_GROUP_COUNT_SUFFIX_RE = re.compile(r"^\s*[\(（]\d+[\)）]\s*$")
+_EXCLUDED_HEADER_CONTROL_TYPES = frozenset({"EditControl", "DocumentControl", "ComboBoxControl"})
+
+
+def _matches_chat_header_title(candidate: str, expected: str) -> bool:
+    """Exact chat header title match, permitting only an optional trailing WeChat group count like '(12)'."""
+    cand = candidate.strip()
+    exp = expected.strip()
+    if not cand or not exp:
+        return False
+    if cand == exp:
+        return True
+    if cand.startswith(exp):
+        return bool(_GROUP_COUNT_SUFFIX_RE.match(cand[len(exp) :]))
+    return False
+
+
+def _rect_coords(ctrl: Any) -> Optional[tuple[int, int, int, int]]:
+    rect = getattr(ctrl, "BoundingRectangle", None)
+    if rect is None:
+        return None
+    try:
+        left = int(rect.left)
+        top = int(rect.top)
+        right = int(rect.right)
+        bottom = int(rect.bottom)
+    except Exception:
+        return None
+    if right <= left or bottom <= top:
+        return None
+    return left, top, right, bottom
+
+
+def _verify_title_in_uia_tree(win: Any, expected_title: str) -> bool:
+    """Check the right-top chat header region of the WeChat window for an exact title match."""
+    expected = expected_title.strip()
+    if not expected:
+        return False
+
+    win_coords = _rect_coords(win)
+    min_header_left: Optional[int] = None
+    max_header_top: Optional[int] = None
+    max_header_bottom: Optional[int] = None
+    if win_coords is not None:
+        w_left, w_top, w_right, _w_bottom = win_coords
+        win_width = w_right - w_left
+        # Exclude left nav + session sidebar (left ~25%) and chat body/composer below the top header bar.
+        min_header_left = w_left + int(win_width * 0.25)
+        max_header_top = w_top + 140
+        max_header_bottom = w_top + 180
+
+    queue: list[tuple[Any, int]] = [(win, 0)]
+    visited = 0
+    while queue and visited < 350:
+        ctrl, depth = queue.pop(0)
+        visited += 1
+        ctrl_type = (getattr(ctrl, "ControlTypeName", "") or "").strip()
+        if depth >= 1 and ctrl_type not in _EXCLUDED_HEADER_CONTROL_TYPES:
+            in_header_region = True
+            if min_header_left is not None and max_header_top is not None and max_header_bottom is not None:
+                coords = _rect_coords(ctrl)
+                if coords is None:
+                    in_header_region = False
+                else:
+                    c_left, c_top, _c_right, c_bottom = coords
+                    if c_left < min_header_left or c_top > max_header_top or c_bottom > max_header_bottom:
+                        in_header_region = False
+            if in_header_region:
+                name = (getattr(ctrl, "Name", "") or "").strip()
+                if _matches_chat_header_title(name, expected):
+                    return True
+        if depth < 8:
+            try:
+                for sub in ctrl.GetChildren():
+                    queue.append((sub, depth + 1))
+            except Exception:
+                continue
+    return False
 
 
 @contextmanager
@@ -168,26 +247,7 @@ class Win32UIABackend:
         win = self._get_cached_window() or self._find_wechat_window()
         if win is None:
             return False
-        expected = expected_title.strip()
-        if not expected:
-            return True
-
-        # Walk top levels of WeChat UIA tree for chat header / title matching expected_title.
-        queue: list[tuple[Any, int]] = [(win, 0)]
-        visited = 0
-        while queue and visited < 350:
-            ctrl, depth = queue.pop(0)
-            visited += 1
-            name = (getattr(ctrl, "Name", "") or "").strip()
-            if depth >= 1 and expected in name:
-                return True
-            if depth < 8:
-                try:
-                    for sub in ctrl.GetChildren():
-                        queue.append((sub, depth + 1))
-                except Exception:
-                    continue
-        return False
+        return _verify_title_in_uia_tree(win, expected_title)
 
     @_with_com_thread
     def paste_and_send_text(self, text: str) -> None:

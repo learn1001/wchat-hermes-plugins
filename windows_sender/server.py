@@ -23,6 +23,7 @@ def create_sender_app(
     backend: WindowsDesktopBackend,
     *,
     api_token: str = "",
+    require_expected_title: bool = True,
 ) -> FastAPI:
     """Create the Windows sender FastAPI app with global UI lock and lock-screen safety."""
     app = FastAPI(title="WeChat Windows UIA Sender", version="0.1.0")
@@ -75,22 +76,46 @@ def create_sender_app(
                     },
                 )
 
+            expected = (req.expectedWindowTitle or "").strip()
+            if require_expected_title and not expected:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "executed": False,
+                        "error_code": "EXPECTED_TITLE_REQUIRED",
+                        "detail": "expectedWindowTitle is required when strict title verification is enabled",
+                    },
+                )
+
             def _execute_ui() -> tuple[int, dict[str, Any]]:
-                if not backend.focus_wechat():
+                try:
+                    if not backend.focus_wechat():
+                        return 503, {
+                            "executed": False,
+                            "error_code": "WECHAT_FOCUS_FAILED",
+                            "detail": "Failed to focus WeChat window",
+                        }
+                    backend.search_and_open_chat(req.target)
+                    if expected and not backend.verify_active_chat_title(expected):
+                        return 422, {
+                            "executed": False,
+                            "error_code": "WINDOW_TITLE_MISMATCH",
+                            "detail": f"Active WeChat window title did not match {expected!r}",
+                        }
+                except Exception as exc:
                     return 503, {
                         "executed": False,
-                        "error_code": "WECHAT_FOCUS_FAILED",
-                        "detail": "Failed to focus WeChat window",
+                        "error_code": "UI_PRE_SEND_FAILED",
+                        "detail": str(exc)[:240],
                     }
-                backend.search_and_open_chat(req.target)
-                expected = (req.expectedWindowTitle or "").strip()
-                if expected and not backend.verify_active_chat_title(expected):
-                    return 422, {
-                        "executed": False,
-                        "error_code": "WINDOW_TITLE_MISMATCH",
-                        "detail": f"Active WeChat window title did not match {expected!r}",
+                try:
+                    backend.paste_and_send_text(req.text)
+                except Exception as exc:
+                    return 500, {
+                        "executed": None,
+                        "error_code": "UI_STATE_UNKNOWN",
+                        "detail": f"Post-paste send state unknown: {exc}"[:240],
                     }
-                backend.paste_and_send_text(req.text)
                 return 200, {"executed": True, "error_code": None, "detail": "OK"}
 
             status_code, payload = await asyncio.to_thread(_execute_ui)

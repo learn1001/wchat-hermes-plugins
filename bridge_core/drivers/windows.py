@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Literal, Optional
 
@@ -105,8 +106,8 @@ class WindowsDriver:
         self._sub_task: Optional[asyncio.Task[None]] = None
         self._stopped = False
         self._realtime_connected = False
-        self._chatlog_seen_seq: dict[str, int] = {}
-        self._weflow_seen_seq: dict[str, int] = {}
+        self._chatlog_poll_state: dict[str, dict[str, Any]] = {}
+        self._weflow_poll_state: dict[str, dict[str, Any]] = {}
 
     async def start(self) -> None:
         self._stopped = False
@@ -301,26 +302,58 @@ class WindowsDriver:
         else:
             self._sub_task = asyncio.create_task(self._chatlog_poll_loop(on_message))
 
+    @staticmethod
+    def _poll_msg_key(msg: NormalizedMessage) -> str:
+        if msg.platform_message_id:
+            return f"id:{msg.platform_message_id}"
+        return f"fb:{msg.timestamp}:{msg.sender_id}:{msg.content[:64]}"
+
     async def _poll_sessions_once(
         self,
-        seen_seq: dict[str, int],
+        poll_state: dict[str, dict[str, Any]],
         on_message: Callable[[NormalizedMessage], Awaitable[None]],
     ) -> None:
+        max_seen_per_session = 500
         for sid in self.subscribed_sessions:
-            msgs = await self.get_messages(sid, limit=20, offset=0)
-            last_seq = seen_seq.get(sid)
-            if last_seq is None:
-                seen_seq[sid] = max((m.sort_seq for m in msgs), default=0)
+            msgs = await self.get_messages(sid, limit=50, offset=0)
+            state = poll_state.get(sid)
+            if state is None:
+                order: deque[str] = deque()
+                seen_set: set[str] = set()
+                for m in msgs:
+                    key = self._poll_msg_key(m)
+                    if key not in seen_set:
+                        seen_set.add(key)
+                        order.append(key)
+                poll_state[sid] = {
+                    "seen": seen_set,
+                    "order": order,
+                    "seed_ts": max((m.timestamp for m in msgs), default=0),
+                }
                 continue
-            fresh = [m for m in msgs if m.sort_seq > last_seq]
-            fresh.sort(key=lambda m: m.sort_seq)
+
+            seen_set = state["seen"]
+            order = state["order"]
+            seed_ts = int(state["seed_ts"])
+            fresh = [
+                m
+                for m in msgs
+                if self._poll_msg_key(m) not in seen_set
+                and (seed_ts <= 0 or m.timestamp >= seed_ts - 60)
+            ]
+            fresh.sort(key=lambda m: (m.timestamp, m.sort_seq, m.platform_message_id))
             for msg in fresh:
-                seen_seq[sid] = max(seen_seq[sid], msg.sort_seq)
+                key = self._poll_msg_key(msg)
+                seen_set.add(key)
+                order.append(key)
+                while len(order) > max_seen_per_session:
+                    evicted = order.popleft()
+                    seen_set.discard(evicted)
                 await on_message(msg)
 
     async def poll_weflow_once(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
         """Single HTTP poll cycle over subscribed sessions when WeFlow WS is unavailable."""
-        await self._poll_sessions_once(self._weflow_seen_seq, on_message)
+        await self._poll_sessions_once(self._weflow_poll_state, on_message)
 
     async def _weflow_ws_loop(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
         ws_headers = self._weflow_headers() or None
@@ -375,7 +408,7 @@ class WindowsDriver:
 
     async def poll_chatlog_once(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
         """Single poll cycle over subscribed sessions for chatlog read backend."""
-        await self._poll_sessions_once(self._chatlog_seen_seq, on_message)
+        await self._poll_sessions_once(self._chatlog_poll_state, on_message)
 
     async def _chatlog_poll_loop(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
         while not self._stopped:
@@ -407,11 +440,20 @@ class WindowsDriver:
                 headers=self._sender_headers(),
                 timeout=httpx.Timeout(15.0, connect=3.0),
             )
-        except httpx.RequestError as exc:
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             return DriverSendOutcome(
                 executed=False,
                 retryable=True,
                 error_code="WINDOWS_SENDER_UNREACHABLE",
+                error_message=str(exc),
+            )
+        except httpx.RequestError as exc:
+            # Timeout or dropped response after connect: UI paste/Enter may have already fired.
+            return DriverSendOutcome(
+                executed=False,
+                uncertain=True,
+                retryable=False,
+                error_code="WINDOWS_SENDER_TIMEOUT_UNKNOWN",
                 error_message=str(exc),
             )
 
@@ -422,6 +464,19 @@ class WindowsDriver:
 
         if resp.status_code == 200 and body.get("executed") is True:
             return DriverSendOutcome(executed=True)
+
+        if (
+            body.get("executed") is None
+            or body.get("error_code") == "UI_STATE_UNKNOWN"
+            or (resp.status_code >= 500 and resp.status_code != 503)
+        ):
+            return DriverSendOutcome(
+                executed=False,
+                uncertain=True,
+                retryable=False,
+                error_code=str(body.get("error_code") or f"HTTP_{resp.status_code}"),
+                error_message=str(body.get("detail") or resp.text)[:240],
+            )
 
         return DriverSendOutcome(
             executed=False,

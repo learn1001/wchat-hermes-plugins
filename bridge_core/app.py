@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
@@ -42,6 +43,7 @@ class BridgeRuntime:
         self.guard = BridgeGuard(
             config.sessions,
             allow_file_roots=config.send_policy.allow_file_roots,
+            store=self.store,
         )
         self.audit = AuditLogger(config.server.audit_log_dir)
         self.event_bus = EventBus(self.store)
@@ -63,6 +65,7 @@ class BridgeRuntime:
                 weflow_http_url=config.driver.macos.weflow_http_url,
                 weflow_ws_url=config.driver.macos.weflow_ws_url,
                 wechatbridge_url=config.driver.macos.wechatbridge_url,
+                wechatbridge_token=config.driver.macos.wechatbridge_token,
                 my_wxid=config.my_wxid,
                 display_name=config.my_display_name,
                 aliases=config.my_aliases or [config.my_display_name],
@@ -191,6 +194,10 @@ class BridgeRuntime:
                 )
 
     async def start(self) -> None:
+        try:
+            self.store.prune_old_records()
+        except Exception as exc:
+            logger.debug("Store startup prune skipped: %s", exc)
         await self.driver.start()
         await self._resolve_session_bindings()
         await self._log_group_nicknames()
@@ -244,6 +251,12 @@ class BridgeRuntime:
 
 def create_app(config: Optional[BridgeConfig] = None, driver: Optional[PlatformDriver] = None) -> FastAPI:
     cfg = config or load_bridge_config()
+    allow_insecure = os.getenv("WCHAT_ALLOW_INSECURE_NO_AUTH", "").strip().lower() in {"1", "true", "yes"}
+    if cfg.driver.type.lower() != "synthetic" and not cfg.api_token.strip() and not allow_insecure:
+        raise RuntimeError(
+            "BRIDGE_API_TOKEN must be configured for non-synthetic drivers "
+            "(set WCHAT_ALLOW_INSECURE_NO_AUTH=true only for local debugging)"
+        )
     runtime = BridgeRuntime(cfg, driver=driver)
 
     @asynccontextmanager
@@ -279,6 +292,7 @@ def create_app(config: Optional[BridgeConfig] = None, driver: Optional[PlatformD
             "platform": status.platform,
             "online": status.online,
             "kill_switch_active": runtime.guard.kill_switch_active,
+            "max_event_seq": runtime.store.get_max_event_seq(),
         }
 
     @app.get("/v1/account", dependencies=[Depends(require_token)])
@@ -288,7 +302,10 @@ def create_app(config: Optional[BridgeConfig] = None, driver: Optional[PlatformD
         return status.model_dump(mode="json")
 
     @app.get("/v1/sessions", dependencies=[Depends(require_token)])
-    async def list_sessions(keyword: str = "", limit: int = 100) -> dict[str, Any]:
+    async def list_sessions(
+        keyword: str = "",
+        limit: int = Query(default=100, ge=1, le=200),
+    ) -> dict[str, Any]:
         kw = keyword.lower().strip()
         items = []
         for b in runtime.guard.list_bindings():
@@ -302,8 +319,8 @@ def create_app(config: Optional[BridgeConfig] = None, driver: Optional[PlatformD
     @app.get("/v1/sessions/{session_id}/messages", dependencies=[Depends(require_token)])
     async def get_messages(
         session_id: str,
-        limit: int = 50,
-        offset: int = 0,
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
         keyword: str = "",
     ) -> dict[str, Any]:
         runtime.guard.require_read(session_id)
@@ -324,9 +341,21 @@ def create_app(config: Optional[BridgeConfig] = None, driver: Optional[PlatformD
         return {"session_id": session_id, "count": len(members), "members": members}
 
     @app.get("/v1/contacts", dependencies=[Depends(require_token)])
-    async def list_contacts(keyword: str = "", limit: int = 100) -> dict[str, Any]:
-        contacts = await runtime.driver.list_contacts(keyword=keyword, limit=limit)
-        return {"count": len(contacts), "contacts": contacts}
+    async def list_contacts(
+        keyword: str = "",
+        limit: int = Query(default=100, ge=1, le=200),
+    ) -> dict[str, Any]:
+        allowed_ids = {b.session_id for b in runtime.guard.list_bindings() if b.allow_read}
+        if not allowed_ids:
+            return {"count": 0, "contacts": []}
+        fetch_limit = min(max(limit, len(allowed_ids) * 5), 500)
+        contacts = await runtime.driver.list_contacts(keyword=keyword, limit=fetch_limit)
+        filtered = [
+            c
+            for c in contacts
+            if str(c.get("username") or c.get("userName") or c.get("wxid") or "").strip() in allowed_ids
+        ][:limit]
+        return {"count": len(filtered), "contacts": filtered}
 
     @app.post("/v1/messages/send-text", dependencies=[Depends(require_token)])
     async def send_text(req: SendTextRequest, wait_ack: bool = True) -> DeliveryRecord:
@@ -363,9 +392,14 @@ def create_app(config: Optional[BridgeConfig] = None, driver: Optional[PlatformD
         return {"status": "injected"}
 
     @app.websocket("/v1/events")
-    async def events_ws(ws: WebSocket, after_seq: int = Query(default=0), token: Optional[str] = Query(default=None)):
+    async def events_ws(
+        ws: WebSocket,
+        after_seq: int = Query(default=-1),
+        token: Optional[str] = Query(default=None),
+    ):
         expected = cfg.api_token
-        if expected and (not token or not hmac.compare_digest(token, expected)):
+        provided = ws.headers.get("x-bridge-token") or token
+        if expected and (not provided or not hmac.compare_digest(provided, expected)):
             await ws.close(code=4401)
             return
         await runtime.event_bus.register(ws, after_seq=after_seq)
@@ -373,6 +407,8 @@ def create_app(config: Optional[BridgeConfig] = None, driver: Optional[PlatformD
             while True:
                 await ws.receive_text()
         except WebSocketDisconnect:
+            pass
+        finally:
             await runtime.event_bus.unregister(ws)
 
     return app

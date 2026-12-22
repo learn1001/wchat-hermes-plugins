@@ -7,7 +7,15 @@ SRC_REPO="${WECHATBRIDGE_SRC_DIR:-$WCHAT_ROOT/../mac-baseline/WeChatBridge-publi
 BUILD_ROOT="$WCHAT_ROOT/.build"
 SRC_STAGE="$BUILD_ROOT/WeChatBridge-src"
 OUT_BIN="$BUILD_ROOT/WeChatBridge"
-SDK_PATH="${WECHATBRIDGE_SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk}"
+if [ -n "${WECHATBRIDGE_SDKROOT:-}" ]; then
+  SDK_PATH="$WECHATBRIDGE_SDKROOT"
+else
+  SDK_PATH="$(xcrun --show-sdk-path 2>/dev/null || true)"
+  # Workaround for CommandLineTools Swift 6.3.x paired with MacOSX27.0.sdk (Swift 6.4 interface)
+  if [[ "$SDK_PATH" == *"MacOSX27."* ]] && [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
+    SDK_PATH="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+  fi
+fi
 MOD_CACHE="${CLANG_MODULE_CACHE_PATH:-/tmp/swift-modcache}"
 
 if [ ! -d "$SRC_REPO" ]; then
@@ -50,7 +58,42 @@ new_req = """private struct SendRequest {
 assert old_req in src, "SendRequest block not found"
 src = src.replace(old_req, new_req, 1)
 
-# 2. Add GET /health endpoint before SendRequest parsing
+# 1b. Bind NWListener strictly to loopback (127.0.0.1) instead of 0.0.0.0
+old_listener = """    func startListener() {
+        do {
+            listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: config.listenPort) ?? 5033)
+            listener?.newConnectionHandler = { connection in
+                connection.start(queue: .global(qos: .userInitiated))
+                self.receive(on: connection)
+            }
+            listener?.start(queue: .main)
+            log("LISTENER_STARTED port=\\(config.listenPort)")
+        } catch {
+            log("ERROR_START_LISTENER: \\(error)")
+        }
+    }"""
+
+new_listener = """    func startListener() {
+        do {
+            let listenPort = NWEndpoint.Port(rawValue: config.listenPort) ?? 5033
+            let params = NWParameters.tcp
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: listenPort)
+            listener = try NWListener(using: params)
+            listener?.newConnectionHandler = { connection in
+                connection.start(queue: .global(qos: .userInitiated))
+                self.receive(on: connection)
+            }
+            listener?.start(queue: .main)
+            log("LISTENER_STARTED host=127.0.0.1 port=\\(config.listenPort)")
+        } catch {
+            log("ERROR_START_LISTENER: \\(error)")
+        }
+    }"""
+
+assert old_listener in src, "startListener block not found"
+src = src.replace(old_listener, new_listener, 1)
+
+# 2. Add GET /health endpoint and optional WECHATBRIDGE_API_TOKEN auth before SendRequest parsing
 old_route = """            let method = String(parts[0]).uppercased()
             let pathAndQuery = String(parts[1])
 
@@ -62,6 +105,22 @@ new_route = """            let method = String(parts[0]).uppercased()
             if method == "GET", (pathAndQuery == "/health" || pathAndQuery == "/v1/health") {
                 self.respond(connection: connection, statusCode: 200, body: "OK: HEALTH")
                 return
+            }
+
+            if let requiredToken = ProcessInfo.processInfo.environment["WECHATBRIDGE_API_TOKEN"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !requiredToken.isEmpty {
+                let providedToken = lines.first(where: {
+                    let lower = $0.lowercased()
+                    return lower.hasPrefix("x-sender-token:") || lower.hasPrefix("x-bridge-token:")
+                })?
+                .split(separator: ":", maxSplits: 1)
+                .last?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if providedToken != requiredToken {
+                    self.respond(connection: connection, statusCode: 401, body: "FAIL: UNAUTHORIZED")
+                    return
+                }
             }
 
             var sendRequest = SendRequest()"""
@@ -136,7 +195,54 @@ old_send_fn = """    func sendViaUISearch(target: String, text: String, filePath
 
         let d = config.uiDelays"""
 
-new_send_fn = """    private func axStringValues(of element: AXUIElement) -> [String] {
+new_send_fn = """    private func axRole(of element: AXUIElement) -> String {
+        var raw: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &raw) == .success,
+           let role = raw as? String {
+            return role
+        }
+        return ""
+    }
+
+    private func axFrame(of element: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef,
+              let sizeVal = sizeRef else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz),
+              sz.width > 0, sz.height > 0 else {
+            return nil
+        }
+        return CGRect(origin: pt, size: sz)
+    }
+
+    private func matchesChatHeaderTitle(_ candidate: String, expected: String) -> Bool {
+        let cand = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let exp = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cand.isEmpty, !exp.isEmpty else { return false }
+        if cand == exp {
+            return true
+        }
+        guard cand.hasPrefix(exp) else { return false }
+        let suffix = String(cand.dropFirst(exp.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard suffix.count >= 3 else { return false }
+        let first = suffix.first!
+        let last = suffix.last!
+        guard (first == "(" && last == ")") || (first == "（" && last == "）") else {
+            return false
+        }
+        let inner = suffix.dropFirst().dropLast()
+        return !inner.isEmpty && inner.allSatisfy({ $0.isASCII && $0.isNumber })
+    }
+
+    private func axStringValues(of element: AXUIElement) -> [String] {
         var values: [String] = []
         for attr in [kAXTitleAttribute as CFString, kAXDescriptionAttribute as CFString, kAXValueAttribute as CFString] {
             var raw: CFTypeRef?
@@ -151,9 +257,31 @@ new_send_fn = """    private func axStringValues(of element: AXUIElement) -> [St
         return values
     }
 
-    private func mainWindowTreeContains(_ element: AXUIElement, text: String, maxDepth: Int) -> Bool {
-        if axStringValues(of: element).contains(where: { $0.contains(text) }) {
-            return true
+    private func mainWindowHeaderMatches(
+        _ element: AXUIElement,
+        expected: String,
+        winFrame: CGRect?,
+        maxDepth: Int
+    ) -> Bool {
+        let excludedRoles: Set<String> = ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"]
+        let role = axRole(of: element)
+        if !excludedRoles.contains(role) {
+            var inHeaderRegion = true
+            if let wf = winFrame {
+                if let ef = axFrame(of: element) {
+                    let minHeaderX = wf.origin.x + wf.size.width * 0.25
+                    let maxHeaderY = wf.origin.y + 140
+                    let maxHeaderBottom = wf.origin.y + 180
+                    if ef.origin.x < minHeaderX || ef.origin.y < wf.origin.y || ef.origin.y > maxHeaderY || (ef.origin.y + ef.size.height) > maxHeaderBottom {
+                        inHeaderRegion = false
+                    }
+                } else {
+                    inHeaderRegion = false
+                }
+            }
+            if inHeaderRegion && axStringValues(of: element).contains(where: { matchesChatHeaderTitle($0, expected: expected) }) {
+                return true
+            }
         }
         guard maxDepth > 0 else { return false }
         for attr in [kAXChildrenAttribute as CFString, "AXVisibleChildren" as CFString] {
@@ -161,7 +289,7 @@ new_send_fn = """    private func axStringValues(of element: AXUIElement) -> [St
             if AXUIElementCopyAttributeValue(element, attr, &rawChildren) == .success,
                let children = rawChildren as? [AXUIElement] {
                 for child in children {
-                    if mainWindowTreeContains(child, text: text, maxDepth: maxDepth - 1) {
+                    if mainWindowHeaderMatches(child, expected: expected, winFrame: winFrame, maxDepth: maxDepth - 1) {
                         return true
                     }
                 }
@@ -191,7 +319,8 @@ new_send_fn = """    private func axStringValues(of element: AXUIElement) -> [St
                 break
             }
         }
-        return mainWindowTreeContains(mainWin, text: expectedTitle, maxDepth: 12)
+        let winFrame = axFrame(of: mainWin)
+        return mainWindowHeaderMatches(mainWin, expected: expectedTitle, winFrame: winFrame, maxDepth: 12)
     }
 
     func sendViaUISearch(

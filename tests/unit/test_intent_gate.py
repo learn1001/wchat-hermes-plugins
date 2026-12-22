@@ -15,6 +15,7 @@ def _mock_transport(responder):
 def test_detect_mention_variants() -> None:
     assert detect_mention("@Hermes助手 帮我看下日志", ["Hermes助手", "小赫"]) == (True, False)
     assert detect_mention("大家看下 @小赫\u2005怎么处理", ["Hermes助手", "小赫"]) == (True, False)
+    assert detect_mention("@小赫赫 你好", ["Hermes助手", "小赫"]) == (False, True)
     assert detect_mention("@张三 你看下这个 PR", ["Hermes助手", "小赫"]) == (False, True)
     assert detect_mention("今天天气真不错", ["Hermes助手", "小赫"]) == (False, False)
 

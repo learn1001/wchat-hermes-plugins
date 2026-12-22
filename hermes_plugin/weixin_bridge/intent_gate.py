@@ -60,7 +60,7 @@ def detect_mention(
     for name in lowered_names:
         escaped = re.escape(name)
         pattern = re.compile(rf"(?:^|[\s\u2005])@{escaped}(?:[\u2005\s,，.。!！?？:：]|$)", re.IGNORECASE)
-        if pattern.search(text) or text.lower().startswith(f"@{name}"):
+        if pattern.search(text):
             return True, False
 
     any_at = re.findall(r"@([^\s\u2005,，.。!！?？:：]{1,32})", text)

@@ -24,6 +24,7 @@ class MacOSDriverConfig(BaseModel):
     weflow_http_url: str = "http://127.0.0.1:5031"
     weflow_ws_url: str = "ws://127.0.0.1:5032"
     wechatbridge_url: str = "http://127.0.0.1:5033"
+    wechatbridge_token: str = ""
     window_title_strict: bool = True
 
 
@@ -126,6 +127,8 @@ def load_bridge_config(
         cfg.server.db_path = os.environ["WCHAT_DB_PATH"].strip()
     if os.getenv("WCHAT_AUDIT_DIR"):
         cfg.server.audit_log_dir = os.environ["WCHAT_AUDIT_DIR"].strip()
+    if os.getenv("WECHATBRIDGE_API_TOKEN"):
+        cfg.driver.macos.wechatbridge_token = os.environ["WECHATBRIDGE_API_TOKEN"].strip()
     if os.getenv("WINDOWS_SENDER_TOKEN"):
         cfg.driver.windows.sender_token = os.environ["WINDOWS_SENDER_TOKEN"].strip()
     if os.getenv("WEFLOW_API_TOKEN"):

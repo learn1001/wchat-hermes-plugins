@@ -3,10 +3,11 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from bridge_core.app import create_app
-from bridge_core.config import BridgeConfig, SendPolicyConfig, ServerConfig
+from bridge_core.config import BridgeConfig, DriverConfig, SendPolicyConfig, ServerConfig
 from bridge_core.drivers.synthetic import SyntheticDriver
 from bridge_core.models import ChatType, MessageKind, NormalizedMessage, SessionBinding
 
@@ -164,3 +165,56 @@ def test_bridge_refuses_ambiguous_or_offline_session_resolution(tmp_path: Path) 
         r = client.get("/v1/sessions", headers={"X-Bridge-Token": "tok"})
         assert r.status_code == 200
         assert r.json()["sessions"][0]["session_id"] == "同名测试群"
+
+
+def test_bridge_fail_closed_auth_contacts_allowlist_and_ws_replay_over_200(tmp_path: Path, monkeypatch) -> None:
+    # P1-1: non-synthetic driver must refuse startup when api_token is empty
+    monkeypatch.delenv("WCHAT_ALLOW_INSECURE_NO_AUTH", raising=False)
+    insecure_cfg = BridgeConfig(
+        server=ServerConfig(db_path=str(tmp_path / "insec.db"), audit_log_dir=str(tmp_path / "a_insec")),
+        driver=DriverConfig(type="macos"),
+        api_token="",
+    )
+    with pytest.raises(RuntimeError, match="BRIDGE_API_TOKEN"):
+        create_app(insecure_cfg)
+
+    # P1-2 & P0-4 & P2-4: contacts filtered by allowlist, WS header auth, live-only default, >200 paginated replay
+    cfg = _make_config(tmp_path)
+    driver = SyntheticDriver(bindings=cfg.sessions)
+
+    async def _all_contacts(keyword: str = "", limit: int = 100):
+        return [
+            {"username": "123@chatroom", "displayName": "合成测试群"},
+            {"username": "secret_other@chatroom", "displayName": "未授权私密群"},
+        ]
+
+    driver.list_contacts = _all_contacts  # type: ignore[method-assign]
+    app = create_app(cfg, driver=driver)
+    headers = {"X-Bridge-Token": "secret_token_123"}
+
+    with TestClient(app) as client:
+        r_contacts = client.get("/v1/contacts", headers=headers)
+        assert r_contacts.status_code == 200
+        assert r_contacts.json()["count"] == 1
+        assert r_contacts.json()["contacts"][0]["username"] == "123@chatroom"
+
+        # Seed 225 historical events directly in the store
+        runtime = app.state.runtime
+        now = int(time.time())
+        for i in range(1, 226):
+            runtime.store.append_event("status_change", {"n": i}, occurred_at=now)
+
+        health = client.get("/v1/health").json()
+        assert health["max_event_seq"] == 225
+
+        # Default after_seq=-1 (cold start) via X-Bridge-Token header receives only live events, NOT 1..225
+        with client.websocket_connect("/v1/events", headers=headers) as ws_live:
+            r_ks = client.post("/v1/admin/kill-switch", headers=headers, json={"active": True, "reason": "live_test"})
+            assert r_ks.status_code == 200
+            evt = ws_live.receive_json()
+            assert evt["seq"] == 226
+
+        # Explicit after_seq=0 replays ALL 226 events across pagination batches without truncating at 200
+        with client.websocket_connect("/v1/events?after_seq=0", headers=headers) as ws_replay:
+            seen_seqs = [ws_replay.receive_json()["seq"] for _ in range(226)]
+            assert seen_seqs == list(range(1, 227))

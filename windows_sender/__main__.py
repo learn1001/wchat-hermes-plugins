@@ -14,7 +14,20 @@ def main() -> None:
     host = os.getenv("WINDOWS_SENDER_HOST", "127.0.0.1").strip() or "127.0.0.1"
     port = int(os.getenv("WINDOWS_SENDER_PORT", "5034"))
     token = os.getenv("WINDOWS_SENDER_TOKEN", "").strip()
-    app = create_sender_app(Win32UIABackend(), api_token=token)
+    if host.lower() not in {"127.0.0.1", "localhost", "::1"} and not token:
+        raise RuntimeError(
+            f"WINDOWS_SENDER_TOKEN must be set when binding non-loopback host {host!r}"
+        )
+    require_expected_title = os.getenv("WINDOWS_SENDER_ALLOW_UNVERIFIED", "").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+    }
+    app = create_sender_app(
+        Win32UIABackend(),
+        api_token=token,
+        require_expected_title=require_expected_title,
+    )
     uvicorn.run(app, host=host, port=port, log_level="info")
 
 
