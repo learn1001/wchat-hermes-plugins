@@ -209,7 +209,7 @@ PowerShell 一键管理命令：
 
 （若读端使用 Go `chatlog`，请在 [config/bridge.windows.yaml](config/bridge.windows.yaml) 中将 `read_backend` 设为 `"chatlog"`。）
 
-详细步骤请参阅 [docs/windows-hermes-testing.md](docs/windows-hermes-testing.md)。
+详细步骤请参阅 [docs/windows-hermes-testing.md](docs/windows-hermes-testing.md)（Windows 完整部署、读端配置、启动顺序与排障手册）。
 
 ---
 
@@ -239,6 +239,6 @@ PowerShell 一键管理命令：
 ## 详细文档
 
 - [macOS + Hermes 真机联调手册](docs/macos-hermes-testing.md)
-- [Windows + Hermes 真机联调手册](docs/windows-hermes-testing.md)
+- [Windows 部署与启动手册](docs/windows-hermes-testing.md)
 - [跨平台微信机器人桥接与Hermes接入开发需求文档](跨平台微信机器人桥接与Hermes接入开发需求文档.md)
 - [跨平台微信桥接与Hermes接入开发设计文档](跨平台微信桥接与Hermes接入开发设计文档.md)
