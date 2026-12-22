@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import threading
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
-from windows_sender.backend import DesktopState
+from windows_sender.backend import DesktopState, _com_thread_scope, _with_com_thread
 from windows_sender.server import create_sender_app
 
 
@@ -78,3 +81,73 @@ def test_windows_sender_blocks_locked_desktop_missing_window_and_title_mismatch(
         assert r_mis.status_code == 422
         assert r_mis.json()["error_code"] == "WINDOW_TITLE_MISMATCH"
         assert backend.pasted_texts == []
+
+
+def test_com_thread_scope_initializes_and_cleans_up_on_success_exception_and_changed_mode() -> None:
+    calls: list[str] = []
+
+    class _FakeOle32:
+        def __init__(self, hr: int) -> None:
+            self._hr = hr
+
+        def CoInitialize(self, arg: object) -> int:
+            calls.append(f"CoInitialize:{arg}")
+            return self._hr
+
+        def CoUninitialize(self) -> None:
+            calls.append("CoUninitialize")
+
+    tl = threading.local()
+    tl.cached_window = object()
+
+    with _com_thread_scope(_FakeOle32(0), tl):
+        assert tl.cached_window is not None
+    assert tl.cached_window is None
+    assert calls == ["CoInitialize:None", "CoUninitialize"]
+
+    # Exception must still invoke CoUninitialize when CoInitialize returned S_OK / S_FALSE
+    calls.clear()
+    try:
+        with _com_thread_scope(_FakeOle32(1), tl):
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert calls == ["CoInitialize:None", "CoUninitialize"]
+
+    # RPC_E_CHANGED_MODE (0x80010106) -> do not call CoUninitialize
+    calls.clear()
+    with _com_thread_scope(_FakeOle32(0x80010106 - 0x100000000), tl):
+        pass
+    assert calls == ["CoInitialize:None"]
+
+
+def test_with_com_thread_decorator_on_backend_method() -> None:
+    events: list[str] = []
+
+    class _DummyOle:
+        def CoInitialize(self, _arg: object) -> int:
+            events.append("init")
+            return 0
+
+        def CoUninitialize(self) -> None:
+            events.append("uninit")
+
+    class _DummyBackend:
+        def __init__(self) -> None:
+            self._ole32 = _DummyOle()
+            self._thread_state = threading.local()
+
+        @_with_com_thread
+        def run(self) -> str:
+            events.append("work")
+            return "ok"
+
+    assert _DummyBackend().run() == "ok"
+    assert events == ["init", "work", "uninit"]
+
+
+def test_win_stack_ps1_avoids_powershell_automatic_args_param() -> None:
+    ps1 = Path(__file__).resolve().parents[2] / "scripts" / "win_stack.ps1"
+    content = ps1.read_text(encoding="utf-8")
+    assert "function Start-Bg([string]$Name, [string[]]$PythonArgs)" in content
+    assert "[string[]]$Args)" not in content

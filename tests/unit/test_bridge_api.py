@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 
 from bridge_core.app import create_app
 from bridge_core.config import BridgeConfig, SendPolicyConfig, ServerConfig
+from bridge_core.drivers.synthetic import SyntheticDriver
 from bridge_core.models import ChatType, MessageKind, NormalizedMessage, SessionBinding
 
 
@@ -90,3 +91,76 @@ def test_bridge_api_auth_send_kill_switch_and_ws_replay(tmp_path: Path) -> None:
         )
         assert r_blocked.status_code == 503
         assert r_blocked.json()["error_code"] == "KILL_SWITCH_ACTIVE"
+
+
+def test_bridge_resolves_display_name_session_id_only_on_unique_exact_match(tmp_path: Path) -> None:
+    binding = SessionBinding(
+        session_id="机器人测试",
+        chat_type=ChatType.GROUP,
+        display_name="机器人测试",
+        search_target="机器人测试",
+        expected_window_title="机器人测试",
+        allow_read=True,
+        allow_send=True,
+    )
+    cfg = BridgeConfig(
+        server=ServerConfig(db_path=str(tmp_path / "b1.db"), audit_log_dir=str(tmp_path / "a1")),
+        sessions=[binding],
+        api_token="tok",
+    )
+    driver = SyntheticDriver(bindings=[])
+    driver.subscribed_sessions = ["机器人测试"]
+    driver._sessions = [
+        {"username": "555888@chatroom", "displayName": "机器人测试", "type": 2},
+        {"username": "999111@chatroom", "displayName": "其他群", "type": 2},
+    ]
+
+    app = create_app(cfg, driver=driver)
+    with TestClient(app) as client:
+        r = client.get("/v1/sessions", headers={"X-Bridge-Token": "tok"})
+        assert r.status_code == 200
+        data = r.json()
+        assert data["count"] == 1
+        assert data["sessions"][0]["session_id"] == "555888@chatroom"
+        assert driver.subscribed_sessions == ["555888@chatroom"]
+
+
+def test_bridge_refuses_ambiguous_or_offline_session_resolution(tmp_path: Path) -> None:
+    binding = SessionBinding(
+        session_id="同名测试群",
+        chat_type=ChatType.GROUP,
+        display_name="同名测试群",
+        search_target="同名测试群",
+        allow_read=True,
+        allow_send=True,
+    )
+    cfg = BridgeConfig(
+        server=ServerConfig(db_path=str(tmp_path / "b2.db"), audit_log_dir=str(tmp_path / "a2")),
+        sessions=[binding],
+        api_token="tok",
+    )
+    driver = SyntheticDriver(bindings=[])
+    driver._sessions = [
+        {"username": "111@chatroom", "displayName": "同名测试群", "type": 2},
+        {"username": "222@chatroom", "displayName": "同名测试群", "type": 2},
+    ]
+    app = create_app(cfg, driver=driver)
+    with TestClient(app) as client:
+        r = client.get("/v1/sessions", headers={"X-Bridge-Token": "tok"})
+        assert r.status_code == 200
+        assert r.json()["sessions"][0]["session_id"] == "同名测试群"
+
+    # Offline / failing list_sessions must keep configured binding safely without crashing
+    class _FailingListDriver(SyntheticDriver):
+        async def list_sessions(self, keyword: str = "", limit: int = 100):
+            raise RuntimeError("weflow down")
+
+    cfg2 = BridgeConfig(
+        server=ServerConfig(db_path=str(tmp_path / "b3.db"), audit_log_dir=str(tmp_path / "a3")),
+        sessions=[binding],
+        api_token="tok",
+    )
+    with TestClient(create_app(cfg2, driver=_FailingListDriver(bindings=[]))) as client:
+        r = client.get("/v1/sessions", headers={"X-Bridge-Token": "tok"})
+        assert r.status_code == 200
+        assert r.json()["sessions"][0]["session_id"] == "同名测试群"

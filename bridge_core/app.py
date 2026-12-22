@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
@@ -10,7 +11,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, W
 from fastapi.responses import JSONResponse
 
 from bridge_core.audit import AuditLogger
-from bridge_core.config import BridgeConfig, load_bridge_config
+from bridge_core.config import BridgeConfig, load_bridge_config, validate_sessions
 from bridge_core.drivers.base import PlatformDriver
 from bridge_core.drivers.macos import MacOSDriver
 from bridge_core.drivers.synthetic import SyntheticDriver
@@ -18,14 +19,18 @@ from bridge_core.drivers.windows import WindowsDriver
 from bridge_core.event_bus import EventBus
 from bridge_core.guard import BridgeGuard, GuardError
 from bridge_core.models import (
+    ChatType,
     DeliveryRecord,
     KillSwitchRequest,
     NormalizedMessage,
     SendFileRequest,
     SendTextRequest,
+    SessionBinding,
 )
 from bridge_core.send_queue import SerialSendQueue
 from bridge_core.store import BridgeStore
+
+logger = logging.getLogger(__name__)
 
 
 class BridgeRuntime:
@@ -86,8 +91,106 @@ class BridgeRuntime:
             bindings=config.sessions,
         )
 
+    async def _resolve_session_bindings(self) -> None:
+        """Resolve display-name placeholder group session_ids into exact ``@chatroom`` IDs."""
+        bindings = self.guard.list_bindings()
+        needs_resolve = [
+            b
+            for b in bindings
+            if b.chat_type == ChatType.GROUP and not b.session_id.endswith("@chatroom")
+        ]
+        if not needs_resolve:
+            return
+
+        try:
+            live_sessions = await self.driver.list_sessions(limit=200)
+        except Exception as exc:
+            logger.warning(
+                "Could not query read backend to resolve display-name session_id; keeping configured bindings (%s)",
+                exc,
+            )
+            return
+
+        updated: list[SessionBinding] = []
+        changed = False
+        for b in bindings:
+            if b.chat_type != ChatType.GROUP or b.session_id.endswith("@chatroom"):
+                updated.append(b)
+                continue
+            target_name = (b.display_name or b.session_id).strip()
+            matches = [
+                s
+                for s in live_sessions
+                if str(s.get("username") or "").endswith("@chatroom")
+                and str(s.get("displayName") or s.get("nickName") or "").strip() == target_name
+            ]
+            if len(matches) == 1:
+                real_id = str(matches[0]["username"]).strip()
+                logger.info("Resolved group session display_name %r -> %s", target_name, real_id)
+                self.audit.log(
+                    "session_resolved",
+                    session_id=real_id,
+                    decision="resolved",
+                    extra={"configured_session_id": b.session_id, "display_name": target_name},
+                )
+                updated.append(b.model_copy(update={"session_id": real_id}))
+                changed = True
+            elif len(matches) > 1:
+                logger.warning(
+                    "Ambiguous group display_name %r matched %d sessions; keeping configured session_id — configure explicit @chatroom ID",
+                    target_name,
+                    len(matches),
+                )
+                updated.append(b)
+            else:
+                logger.warning(
+                    "No exact session match for group display_name %r; keeping configured session_id",
+                    target_name,
+                )
+                updated.append(b)
+
+        if changed:
+            validate_sessions(updated)
+            self.guard.replace_bindings(updated)
+            self.config.sessions = updated
+            if hasattr(self.driver, "subscribed_sessions"):
+                self.driver.subscribed_sessions = [b.session_id for b in updated if b.allow_read]
+
+    async def _log_group_nicknames(self) -> None:
+        """Non-fatal startup diagnostic logging whether self group nicknames can be queried."""
+        my_wxid = (self.config.my_wxid or "").strip().lower()
+        for binding in self.guard.list_bindings():
+            if binding.chat_type != ChatType.GROUP or not binding.allow_read:
+                continue
+            try:
+                members = await self.driver.get_group_members(binding.session_id)
+            except Exception as exc:
+                logger.debug("Group member check skipped for %s (%s)", binding.session_id, exc)
+                continue
+            found = any(
+                bool(m.get("isSelf") or m.get("is_self"))
+                or (
+                    my_wxid
+                    and any(
+                        str(m.get(k) or "").strip().lower() == my_wxid
+                        for k in ("platformId", "wxid", "username", "userName", "id")
+                    )
+                )
+                for m in members
+            )
+            if found:
+                logger.info("Startup group member check OK for %s (members=%d)", binding.session_id, len(members))
+            else:
+                logger.info(
+                    "Startup group member check: self account not yet matched in %s (members=%d)",
+                    binding.session_id,
+                    len(members),
+                )
+
     async def start(self) -> None:
         await self.driver.start()
+        await self._resolve_session_bindings()
+        await self._log_group_nicknames()
         # Seed baseline cursors for allowlisted sessions when no cursor is persisted yet.
         for binding in self.guard.list_bindings():
             if not binding.allow_read or self.store.get_cursor(binding.session_id) is not None:

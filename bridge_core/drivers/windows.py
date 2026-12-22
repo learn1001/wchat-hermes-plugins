@@ -91,7 +91,11 @@ class WindowsDriver:
         self.aliases = aliases or [display_name]
         self.subscribed_sessions = list(subscribed_sessions or [])
         self.window_title_strict = window_title_strict
-        self._http = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0), transport=http_transport)
+        self._http = httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0, connect=3.0),
+            transport=http_transport,
+            trust_env=False,
+        )
         self._sub_task: Optional[asyncio.Task[None]] = None
         self._stopped = False
         self._realtime_connected = False

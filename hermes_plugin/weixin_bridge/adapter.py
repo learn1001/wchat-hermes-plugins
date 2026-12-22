@@ -39,6 +39,43 @@ _PLATFORM_HINT = (
 )
 
 
+def _wxid_matches(candidate: Any, my_wxid: str) -> bool:
+    c = str(candidate or "").strip().lower()
+    m = (my_wxid or "").strip().lower()
+    if not c or not m:
+        return False
+    return c == m or c.startswith(f"{m}_") or m.startswith(f"{c}_")
+
+
+def _extract_self_group_names(members: list[dict[str, Any]], my_wxid: str) -> list[str]:
+    """Derive this account's display/group nicknames inside a group from member metadata."""
+    names: list[str] = []
+    for member in members or []:
+        if not isinstance(member, Mapping):
+            continue
+        is_self = bool(member.get("isSelf") is True or member.get("is_self") is True)
+        id_match = any(
+            _wxid_matches(member.get(k), my_wxid)
+            for k in ("platformId", "wxid", "username", "userName", "id")
+        )
+        if not (is_self or id_match):
+            continue
+        for key in (
+            "groupNickname",
+            "group_nickname",
+            "displayName",
+            "display_name",
+            "accountName",
+            "account_name",
+            "nickName",
+            "nickname",
+        ):
+            val = str(member.get(key) or "").strip()
+            if val:
+                names.append(val)
+    return list(dict.fromkeys(names))
+
+
 class WeixinBridgeAdapter(BasePlatformAdapter):
     """Bridges local Bridge Core HTTP/WS events and sends into Hermes Gateway."""
 
@@ -74,9 +111,12 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         self._last_seq = 0
         self._sessions_cache: dict[str, dict[str, Any]] = {}
         self._bot_names: list[str] = ["Hermes助手"]
+        self._account_wxid: str = ""
+        self._group_bot_names: dict[str, list[str]] = {}
 
     async def _refresh_metadata(self) -> None:
         account = await self.client.get_account()
+        self._account_wxid = str(account.get("wxid") or "").strip()
         names = [account.get("display_name"), *(account.get("aliases") or [])]
         self._bot_names = [str(n).strip() for n in names if n and str(n).strip()] or ["Hermes助手"]
 
@@ -85,6 +125,17 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
 
         for sid, s in self._sessions_cache.items():
             if s.get("chat_type") == "group":
+                try:
+                    members = await self.client.get_group_members(sid)
+                    resolved = _extract_self_group_names(members, self._account_wxid)
+                    if resolved:
+                        self._group_bot_names[sid] = resolved
+                        logger.info("Weixin Bridge: resolved group nickname for %s (count=%d)", sid, len(resolved))
+                        logger.debug("Weixin Bridge: group %s bot names=%s", sid, resolved)
+                    else:
+                        logger.warning("Weixin Bridge: could not resolve this account's group nickname for %s", sid)
+                except Exception as exc:
+                    logger.warning("Weixin Bridge: could not resolve this account's group nickname for %s (%s)", sid, exc)
                 try:
                     recent = await self.client.get_messages(sid, limit=10)
                     entries = [
@@ -197,7 +248,15 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         text = str(payload.get("content") or "")
         ts = int(payload.get("timestamp") or 0)
 
-        bot_names = list(dict.fromkeys([*self._bot_names, *(session_meta.get("group_aliases") or [])]))
+        bot_names = list(
+            dict.fromkeys(
+                [
+                    *self._group_bot_names.get(session_id, []),
+                    *self._bot_names,
+                    *(session_meta.get("group_aliases") or []),
+                ]
+            )
+        )
         decision = await self.intent_gate.evaluate(
             session_id=session_id,
             chat_type=chat_type,

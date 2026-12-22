@@ -8,6 +8,7 @@ import httpx
 
 from bridge_core.app import BridgeRuntime
 from bridge_core.config import BridgeConfig, DriverConfig, SendPolicyConfig, ServerConfig, WindowsDriverConfig
+from bridge_core.drivers._weflow_common import normalize_weflow_chatlab_messages, normalize_weflow_ws_message
 from bridge_core.drivers.windows import WindowsDriver
 from bridge_core.models import ChatType, DeliveryState, NormalizedMessage, SendTextRequest, SessionBinding
 
@@ -253,3 +254,61 @@ async def test_windows_driver_chatlog_backend_polling() -> None:
     assert "chatlog 新消息" in received[0].content
 
     await driver._http.aclose()
+
+
+async def test_windows_driver_ignores_broken_proxy_env_and_preserves_weflow_mentions(monkeypatch) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://:1")
+    monkeypatch.setenv("ALL_PROXY", "socks5://:1")
+
+    driver = WindowsDriver(read_backend="weflow")
+    assert driver._http.trust_env is False
+    await driver._http.aclose()
+
+    ws_msg = normalize_weflow_ws_message(
+        {
+            "type": "new_message",
+            "sessionId": "room@chatroom",
+            "mentionMe": True,
+            "message": {
+                "sender": "wxid_alice",
+                "senderName": "Alice",
+                "type": 0,
+                "timestamp": 1700000300,
+                "platformMessageId": "ws_m1",
+                "content": "@小赫 看下这个",
+                "mentions": [{"wxid": "wxid_bot", "groupNickname": "小赫"}],
+                "isSelf": False,
+            },
+        },
+        my_wxid="wxid_bot",
+    )
+    assert ws_msg is not None
+    assert ws_msg.mention_me is True
+    assert ws_msg.mentions == ["小赫"]
+    assert ws_msg.sender_name == "Alice"
+    assert ws_msg.is_self is False
+
+    chatlab_msgs = normalize_weflow_chatlab_messages(
+        "room@chatroom",
+        {
+            "members": [{"platformId": "wxid_other", "groupNickname": "BotAlias"}],
+            "messages": [
+                {
+                    "sender": "wxid_other",
+                    "timestamp": 1700000301,
+                    "type": 0,
+                    "content": "自发消息",
+                    "platformMessageId": "cl_m1",
+                    "isSelf": True,
+                    "mentionMe": False,
+                    "mentions": ["Alice"],
+                }
+            ],
+        },
+        my_wxid="wxid_bot",
+    )
+    assert len(chatlab_msgs) == 1
+    assert chatlab_msgs[0].is_self is True
+    assert chatlab_msgs[0].mentions == ["Alice"]
+    assert chatlab_msgs[0].mention_me is False

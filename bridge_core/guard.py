@@ -47,6 +47,10 @@ class BridgeGuard:
     def list_bindings(self) -> list[SessionBinding]:
         return list(self._sessions.values())
 
+    def replace_bindings(self, sessions: list[SessionBinding]) -> None:
+        """Atomically replace configured bindings (e.g. after resolving display names)."""
+        self._sessions = {s.session_id: s for s in sessions}
+
     def get_binding(self, session_id: str) -> Optional[SessionBinding]:
         return self._sessions.get(session_id)
 

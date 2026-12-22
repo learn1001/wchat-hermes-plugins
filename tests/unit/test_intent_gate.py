@@ -140,3 +140,24 @@ async def test_intent_gate_fail_closed_on_error() -> None:
     assert decision.allow is False
     assert decision.route == "error_fail_closed"
     await gate.aclose()
+
+
+async def test_typesafe_client_survives_broken_proxy_env(monkeypatch) -> None:
+    monkeypatch.setenv("http_proxy", "http://:1")
+    monkeypatch.setenv("HTTP_PROXY", "http://:1")
+    client = TypeSafeIntentClient(api_key="test_key")
+    assert client._client.trust_env is False
+    await client.aclose()
+
+    monkeypatch.delenv("http_proxy", raising=False)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:1:2")
+    client2 = TypeSafeIntentClient(api_key="test_key")
+    assert client2._client.trust_env is False
+    await client2.aclose()
+
+    monkeypatch.delenv("https_proxy", raising=False)
+    monkeypatch.setenv("TYPESAFE_TRUST_ENV", "false")
+    client3 = TypeSafeIntentClient(api_key="test_key")
+    assert client3._client.trust_env is False
+    await client3.aclose()

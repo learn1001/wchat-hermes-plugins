@@ -3,10 +3,47 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Optional, Protocol
+from typing import Any, Iterator, Optional, Protocol
+
+_S_OK = 0
+_S_FALSE = 1
+_RPC_E_CHANGED_MODE = 0x80010106
+
+
+@contextmanager
+def _com_thread_scope(ole32: Any, thread_local: Optional[threading.local] = None) -> Iterator[None]:
+    """Initialize COM on worker threads (e.g. ``asyncio.to_thread``) and tear down safely."""
+    hr_raw = ole32.CoInitialize(None)
+    hr_u32 = int(hr_raw) & 0xFFFFFFFF
+    should_uninit = hr_u32 in (_S_OK, _S_FALSE)
+    try:
+        yield
+    finally:
+        if should_uninit:
+            if thread_local is not None and hasattr(thread_local, "cached_window"):
+                thread_local.cached_window = None
+            ole32.CoUninitialize()
+
+
+def _with_com_thread(fn: Any) -> Any:
+    """Decorator ensuring COM is initialized on the calling worker thread before UIA calls."""
+
+    @functools.wraps(fn)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        ole32 = getattr(self, "_ole32", None)
+        thread_local = getattr(self, "_thread_state", None)
+        if ole32 is None:
+            return fn(self, *args, **kwargs)
+        with _com_thread_scope(ole32, thread_local):
+            return fn(self, *args, **kwargs)
+
+    return wrapper
 
 
 @dataclass(frozen=True)
@@ -47,7 +84,14 @@ class Win32UIABackend:
         self._auto = __import__("uiautomation")
         self._user32 = ctypes.windll.user32
         self._kernel32 = ctypes.windll.kernel32
-        self._cached_window: Any = None
+        self._ole32 = ctypes.windll.ole32
+        self._thread_state = threading.local()
+
+    def _get_cached_window(self) -> Any:
+        return getattr(self._thread_state, "cached_window", None)
+
+    def _set_cached_window(self, win: Any) -> None:
+        self._thread_state.cached_window = win
 
     def _is_desktop_locked_or_non_interactive(self) -> tuple[bool, bool, str]:
         """Use OpenInputDesktop to detect Win+L lock screen or disconnected RDP session."""
@@ -76,12 +120,13 @@ class Win32UIABackend:
                 return child
         return None
 
+    @_with_com_thread
     def check_desktop_state(self) -> DesktopState:
         locked, interactive, detail = self._is_desktop_locked_or_non_interactive()
         win = None
         if not locked:
             win = self._find_wechat_window()
-        self._cached_window = win
+        self._set_cached_window(win)
         return DesktopState(
             desktop_locked=locked,
             interactive=interactive,
@@ -89,11 +134,12 @@ class Win32UIABackend:
             detail=detail,
         )
 
+    @_with_com_thread
     def focus_wechat(self) -> bool:
-        win = self._cached_window or self._find_wechat_window()
+        win = self._get_cached_window() or self._find_wechat_window()
         if win is None:
             return False
-        self._cached_window = win
+        self._set_cached_window(win)
         try:
             win.SetActive()
             win.SetTopmost(False)
@@ -102,8 +148,9 @@ class Win32UIABackend:
         except Exception:
             return False
 
+    @_with_com_thread
     def search_and_open_chat(self, search_target: str) -> None:
-        win = self._cached_window or self._find_wechat_window()
+        win = self._get_cached_window() or self._find_wechat_window()
         if win is None:
             raise RuntimeError("WeChat window not found")
         win.SendKeys("{Ctrl}f")
@@ -116,8 +163,9 @@ class Win32UIABackend:
         win.SendKeys("{Enter}")
         time.sleep(self.search_delay_s + 0.1)
 
+    @_with_com_thread
     def verify_active_chat_title(self, expected_title: str) -> bool:
-        win = self._cached_window or self._find_wechat_window()
+        win = self._get_cached_window() or self._find_wechat_window()
         if win is None:
             return False
         expected = expected_title.strip()
@@ -141,8 +189,9 @@ class Win32UIABackend:
                     continue
         return False
 
+    @_with_com_thread
     def paste_and_send_text(self, text: str) -> None:
-        win = self._cached_window or self._find_wechat_window()
+        win = self._get_cached_window() or self._find_wechat_window()
         if win is None:
             raise RuntimeError("WeChat window not found")
         self._set_clipboard_text(text)

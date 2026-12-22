@@ -17,26 +17,47 @@ Windows 方案保持 `Bridge Core`、`TypeSafe AI` 意图门控与 `Hermes Platf
 ## 2. Windows 原生环境准备
 
 ```powershell
-# 1. 创建 venv 并安装运行依赖 + Windows UIA 依赖
-python -m venv .venv
-.\.venv\Scripts\pip.exe install fastapi "uvicorn[standard]" pydantic httpx websockets PyYAML python-dotenv uiautomation
+# 1. 创建独立 .venv 并安装运行依赖 + Windows UIA 依赖（推荐使用 uv，不污染 Hermes 环境）
+uv venv .venv
+uv pip install --python .venv\Scripts\python.exe -e ".[windows]"
+# 若未使用 uv，也可用：
+# python -m venv .venv
+# .\.venv\Scripts\pip.exe install -e ".[windows]"
 
-# 2. 登录 Windows 微信客户端，并启动 WeFlow（5031/5032）或 chatlog（5030）
+# 2. 登录 Windows 微信客户端，并单独启动 WeFlow（5031/5032）或 chatlog（5030）
+#    注意：仅安装官方微信客户端时可以发消息，但没有消息读端；必须启动 WeFlow 或 chatlog 才能收群消息。
 # 3. 准备 .env（参考 .env.example），填写 BRIDGE_API_TOKEN、TYPESAFE_API_KEY、MY_WXID、WINDOWS_SENDER_TOKEN
 ```
+
+### 端口一览
+
+| 服务 | 默认端口 | 职责 |
+| --- | --- | --- |
+| Go `chatlog` | `5030` | 可选读端（HTTP 轮询） |
+| Windows 版 `WeFlow` | `5031` / `5032` | 推荐读端（HTTP + WebSocket 实时推送） |
+| `windows_sender` | `5034` | 写端（Win32 锁屏检测 + UIA 发送） |
+| `Bridge Core` | `18790` | 核心状态机、白名单、串行发送队列 |
+
+### 配置群聊与动态群昵称
+
+1. 如果暂时未查出 `@chatroom` ID，可以先将**精确群名称**同时填入 [config/sessions.yaml](../config/sessions.yaml) 的 `session_id` 和 `display_name`。启动 WeFlow / chatlog 后再重启 `Bridge Core`，启动阶段会自动向读端查询唯一精确匹配的群并将 `session_id` 解析为真实 `@chatroom`（重名歧义时会拒绝猜测并保留原配置）。
+2. 插件在刷新群成员时会读取 `/v1/sessions/{session_id}/members`，优先根据 `isSelf: true` 或 `.env` 中的 `MY_WXID` 自动识别当前账号在该群的 `groupNickname`，无需在每个群手动硬编码 `group_aliases`。
+3. 即使本机存在异常系统代理环境变量（例如无效端口 `:1`），本地 Bridge Core / Windows 驱动 / `BridgeClient` 均已关闭系统代理读取（`trust_env=False`），TypeSafe 外部请求也会自动兜底回退。
 
 ---
 
 ## 3. 启动 Windows 栈
 
 ```powershell
-# 环境体检
+# 环境、依赖与端口体检
 .\scripts\win_stack.ps1 doctor
 
 # 启动 windows_sender (5034) 与 bridge_core (18790)
 .\scripts\win_stack.ps1 start
 .\scripts\win_stack.ps1 status
 ```
+
+> **状态说明**：若 `Bridge Core` 健康检查返回 `online: false`，表示读端（WeFlow `5031/5032` 或 chatlog `5030`）尚未接入；`windows_sender (5034)` 与 Hermes `weixin_bridge` 插件连接状态（`connected`）不依赖 `online`，但只有读端上线后群消息才会推送到 Hermes。
 
 如需在 **本机 Windows Hermes** 运行：
 

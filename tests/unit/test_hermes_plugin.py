@@ -273,3 +273,85 @@ async def test_adapter_inbound_gate_and_unknown_send_not_retried() -> None:
 
     await gate.aclose()
     await b_client.aclose()
+
+
+async def test_adapter_resolves_dynamic_group_nickname_and_ignores_broken_proxy(monkeypatch) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://:1")
+
+    def bridge_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/account":
+            return httpx.Response(200, json={"wxid": "wxid_my_bot", "display_name": "默认全局名", "aliases": []})
+        if request.url.path == "/v1/sessions":
+            return httpx.Response(
+                200,
+                json={
+                    "sessions": [
+                        {
+                            "session_id": "g_dyn@chatroom",
+                            "chat_type": "group",
+                            "display_name": "动态昵称群",
+                            "intent_gate_enabled": True,
+                            "group_aliases": [],
+                        },
+                        {
+                            "session_id": "g_self@chatroom",
+                            "chat_type": "group",
+                            "display_name": "isSelf群",
+                            "intent_gate_enabled": True,
+                            "group_aliases": [],
+                        },
+                    ]
+                },
+            )
+        if request.url.path == "/v1/sessions/g_dyn@chatroom/members":
+            return httpx.Response(
+                200,
+                json={"members": [{"platformId": "wxid_my_bot", "groupNickname": "群内专名A"}]},
+            )
+        if request.url.path == "/v1/sessions/g_self@chatroom/members":
+            return httpx.Response(
+                200,
+                json={"members": [{"platformId": "wxid_unknown", "isSelf": True, "groupNickname": "群内专名B"}]},
+            )
+        if request.url.path.endswith("/messages"):
+            return httpx.Response(200, json={"messages": []})
+        return httpx.Response(404)
+
+    def typesafe_should_not_be_called(_req: httpx.Request) -> httpx.Response:
+        raise AssertionError("TypeSafe should be bypassed by dynamic @groupNickname fast-path")
+
+    b_client = BridgeClient(base_url="http://127.0.0.1:18790", transport=httpx.MockTransport(bridge_handler))
+    assert b_client._http.trust_env is False
+    ts_client = TypeSafeIntentClient(api_key="test_key", transport=httpx.MockTransport(typesafe_should_not_be_called))
+    gate = GroupIntentGate(typesafe_client=ts_client, non_mention_cooldown_seconds=0.0)
+    adapter = WeixinBridgeAdapter(PlatformConfig(), bridge_client=b_client, intent_gate=gate)
+    await adapter._refresh_metadata()
+
+    now = int(time.time())
+    ok1 = await adapter.process_bridge_message(
+        {
+            "session_id": "g_dyn@chatroom",
+            "sender_id": "wxid_u1",
+            "sender_name": "张三",
+            "content": "@群内专名A 请总结",
+            "timestamp": now,
+        }
+    )
+    ok2 = await adapter.process_bridge_message(
+        {
+            "session_id": "g_self@chatroom",
+            "sender_id": "wxid_u2",
+            "sender_name": "李四",
+            "content": "@群内专名B 帮我看看",
+            "timestamp": now + 1,
+        }
+    )
+    assert ok1 is True
+    assert ok2 is True
+    assert len(adapter.handled_events) == 2
+    assert adapter.handled_events[0].metadata["intent_route"] == "mention_fastpath"
+    assert adapter.handled_events[1].metadata["intent_route"] == "mention_fastpath"
+
+    await gate.aclose()
+    await b_client.aclose()

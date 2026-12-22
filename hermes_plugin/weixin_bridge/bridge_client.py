@@ -19,6 +19,7 @@ class BridgeClient:
         base_url: str,
         token: str = "",
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        trust_env: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token.strip()
@@ -28,6 +29,7 @@ class BridgeClient:
             headers=headers,
             timeout=httpx.Timeout(25.0, connect=3.0),
             transport=transport,
+            trust_env=trust_env,
         )
 
     async def aclose(self) -> None:

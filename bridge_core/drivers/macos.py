@@ -48,7 +48,7 @@ class MacOSDriver:
         self.aliases = aliases or [display_name]
         self.subscribed_sessions = list(subscribed_sessions or [])
         self.window_title_strict = window_title_strict
-        self._http = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0))
+        self._http = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0), trust_env=False)
         self._ws_task: Optional[asyncio.Task[None]] = None
         self._stopped = False
         self._ws_connected = False

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -79,6 +80,7 @@ class TypeSafeIntentClient:
         model: str = _TYPESAFE_DEFAULT_MODEL,
         timeout_seconds: float = 2.5,
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        trust_env: Optional[bool] = None,
     ) -> None:
         self.api_key = (
             api_key if api_key is not None else str(scoped_secret("TYPESAFE_API_KEY", "") or "")
@@ -88,7 +90,36 @@ class TypeSafeIntentClient:
         ).strip()
         self.model = model
         self.timeout = httpx.Timeout(timeout_seconds, connect=min(1.0, timeout_seconds))
-        self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport)
+        resolved_trust_env = trust_env
+        if resolved_trust_env is None:
+            raw_te = str(scoped_secret("TYPESAFE_TRUST_ENV", "") or "").strip().lower()
+            if raw_te in {"true", "1", "yes"}:
+                resolved_trust_env = True
+            elif raw_te in {"false", "0", "no"}:
+                resolved_trust_env = False
+        if resolved_trust_env is not None:
+            self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport, trust_env=resolved_trust_env)
+        else:
+            proxy_broken_reason: Optional[str] = None
+            try:
+                for scheme, purl in urllib.request.getproxies().items():
+                    if scheme in {"http", "https", "all", "socks", "socks5"} and purl:
+                        parsed_url = httpx.URL(purl)
+                        if not parsed_url.host:
+                            proxy_broken_reason = f"empty proxy host for {scheme}: {purl!r}"
+                            break
+            except Exception as exc:
+                proxy_broken_reason = f"{type(exc).__name__}: {exc}"
+
+            if proxy_broken_reason is not None:
+                logger.warning("TypeSafe client detected invalid proxy (%s); falling back to trust_env=False", proxy_broken_reason)
+                self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport, trust_env=False)
+            else:
+                try:
+                    self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport, trust_env=True)
+                except (ValueError, httpx.InvalidURL, RuntimeError, ImportError) as exc:
+                    logger.warning("TypeSafe client failed to load proxy env (%s); falling back to trust_env=False", exc)
+                    self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport, trust_env=False)
 
     async def aclose(self) -> None:
         await self._client.aclose()

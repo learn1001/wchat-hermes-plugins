@@ -46,9 +46,43 @@ function Cmd-Doctor {
     if ($wc) { Write-Host "[OK] WeChat process running" } else { Write-Host "[WARN] WeChat process not detected" }
     if (Test-Path (Join-Path $WchatRoot ".env")) { Write-Host "[OK] wchat .env exists" } else { Write-Host "[WARN] wchat .env missing" }
     if (Test-Path (Join-Path $WchatRoot "config\bridge.windows.yaml")) { Write-Host "[OK] bridge.windows.yaml present" }
+
+    try {
+        & $py -c "import httpx, yaml, dotenv, uiautomation" 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[OK] Python deps importable (httpx, yaml, dotenv, uiautomation)"
+        } else {
+            Write-Host "[WARN] Missing Windows deps. Run: uv venv .venv; uv pip install --python .venv\Scripts\python.exe -e `".[windows]`""
+        }
+    } catch {
+        Write-Host "[WARN] Python dependency probe failed: $_"
+    }
+
+    $ports = @(
+        @{ Port = 5030; Label = "chatlog HTTP read backend" },
+        @{ Port = 5031; Label = "WeFlow HTTP read backend" },
+        @{ Port = 5032; Label = "WeFlow WS read push" },
+        @{ Port = 5034; Label = "windows_sender UIA write service" },
+        @{ Port = 18790; Label = "Bridge Core" }
+    )
+    $readUp = $false
+    foreach ($p in $ports) {
+        $listening = $false
+        try {
+            $listening = [bool](Get-NetTCPConnection -LocalPort $p.Port -State Listen -ErrorAction SilentlyContinue)
+        } catch {
+            $listening = $false
+        }
+        $tag = if ($listening) { "[OK] listening" } else { "[INFO] not listening" }
+        Write-Host ("    port {0,-5} ({1}): {2}" -f $p.Port, $p.Label, $tag)
+        if ($listening -and ($p.Port -in 5030, 5031, 5032)) { $readUp = $true }
+    }
+    if (-not $readUp) {
+        Write-Host "[WARN] No read backend listening on 5030 (chatlog) or 5031/5032 (WeFlow). Official WeChat alone only supports sending; start WeFlow or chatlog to receive messages."
+    }
 }
 
-function Start-Bg([string]$Name, [string[]]$Args) {
+function Start-Bg([string]$Name, [string[]]$PythonArgs) {
     $pidFile = Join-Path $PidDir "$Name.pid"
     if (Test-Path $pidFile) {
         $oldPid = Get-Content $pidFile
@@ -60,7 +94,7 @@ function Start-Bg([string]$Name, [string[]]$Args) {
     $py = Get-VenvPython
     $outLog = Join-Path $LogDir "$Name.out.log"
     $errLog = Join-Path $LogDir "$Name.err.log"
-    $proc = Start-Process -FilePath $py -ArgumentList $Args -WorkingDirectory $WchatRoot -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
+    $proc = Start-Process -FilePath $py -ArgumentList $PythonArgs -WorkingDirectory $WchatRoot -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
     Set-Content -Path $pidFile -Value $proc.Id
     Write-Host "[$Name] started (pid $($proc.Id))"
 }
