@@ -11,8 +11,8 @@ Windows 端读写职责清晰分离：
 
 | 组件 | 默认端口 | 所在位置 | 职责 |
 | --- | --- | --- | --- |
-| **Go `chatlog`**（可选读端） | `5030` | 外部独立程序 | 解密本地微信库并提供 HTTP 轮询接口 |
-| **Windows 版 WeFlow**（推荐读端） | `5031`（HTTP） / `5032`（WS） | 外部独立程序 | 解密本地微信库并暴露本地 API（仅开 `5031` 时自动 HTTP 轮询兜底） |
+| **Windows 版 WeFlow-Lite**（推荐读端） | `5031`（HTTP） / 可选 `5032`（WS） | 外部独立 Windows 安装包（`.exe`） | 解密本地微信库并暴露本地 API（仅开 `5031` 时自动 HTTP 轮询兜底） |
+| **Go `chatlog`**（备选读端） | `5030` | 外部独立程序（需已有归档或社区 Fork） | 解密本地微信库并提供 HTTP 轮询接口 |
 | **`windows_sender`**（写端） | `5034` | 本仓库内置 | Win32 锁屏/RDP 检测 + UIAutomation 操控官方微信发消息 |
 | **`Bridge Core`**（桥接核心） | `18790` | 本仓库内置 | 白名单、防串群、串行发送队列、回声 ACK、事件总线 |
 | **Hermes `weixin-bridge` 插件** | — | 本仓库内置 | 接入 Hermes Gateway + TypeSafe AI 群聊意图门控 + 3 个只读工具 |
@@ -24,8 +24,9 @@ Windows 端读写职责清晰分离：
 ## 2. 环境前置与代码准备
 
 ### 2.1 基础软件要求
-- Windows 10 / 11（需处于**登录亮屏的交互桌面会话**，避免锁屏或断开 RDP）
-- 官方微信 PC 客户端（3.x 或 4.x），并已登录测试账号
+- Windows 10 / 11 x64（需处于**登录亮屏的交互桌面会话**，避免锁屏或断开 RDP）
+- 官方微信 PC 客户端（推荐 4.x，适配 WeFlow-Lite），并已登录测试账号
+- **Windows 版 WeFlow-Lite 桌面安装包**（`WeFlow-Lite-<version>-x64-Setup.exe`，从 GitHub Releases 下载；**注意：WeFlow 不是 `pip` 或 `npm` 包，也不能用 macOS 版 `weflow-api-cli-public`**）
 - Python 3.9+（推荐同时安装 `uv`）与 Git
 - 已安装 Hermes Agent（本机 Windows Hermes，或准备通过内网隧道远程接入的 Mac/Linux Hermes）
 
@@ -48,21 +49,29 @@ uv pip install --python .venv\Scripts\python.exe -e ".[windows]"
 
 ---
 
-## 3. 部署并启动消息读端（二选一，必选）
+## 3. 部署并启动消息读端（必选，独立桌面软件）
 
-### 方案 A（推荐）：Windows 版 WeFlow（HTTP `5031` / WS `5032`）
+> **重要说明**：`uv pip install -e ".[windows]"` 只会安装 Python 依赖（Bridge Core + `windows_sender`）。消息读端 **WeFlow-Lite 是独立的 Windows 桌面安装程序（`.exe`）**，不是 Python/npm 包，需按下方步骤单独下载安装。
 
-1. 从官方仓库下载安装 Windows 版 WeFlow：`https://github.com/hicccc77/WeFlow`
-2. 启动 WeFlow，按界面引导完成微信数据库密钥提取与本地解密。
-3. 在 WeFlow 中打开 **设置 → API 服务 → 启动服务**（默认监听 `http://127.0.0.1:5031`）。
-4. 若 WeFlow 开启了 Access Token，请复制该 Token 备用（下一步写入 `wchat/.env` 的 `WEFLOW_API_TOKEN`）。
-5. 兼容说明：
+### 方案 A（推荐）：Windows 版 WeFlow-Lite（HTTP `5031` / 可选 WS `5032`）
+
+1. 打开官方 GitHub Releases 页面下载最新的 **Windows x64 安装包**：
+   - Releases 页面：`https://github.com/hicccc77/WeFlow/releases`
+   - 安装包文件名形如：**`WeFlow-Lite-<version>-x64-Setup.exe`**（例如 `v1.7.0` 对应 `WeFlow-Lite-1.7.0-x64-Setup.exe`，同页提供 `.sha256` 校验文件；可选用 `Get-FileHash .\WeFlow-Lite-1.7.0-x64-Setup.exe -Algorithm SHA256` 核对）。
+2. 双击运行 `WeFlow-Lite-<version>-x64-Setup.exe` 完成安装。
+   - 默认安装路径通常为 `%LOCALAPPDATA%\Programs\WeFlow-Lite\WeFlow-Lite.exe`（或 `C:\Program Files\WeFlow-Lite\WeFlow-Lite.exe`），`.\scripts\win_stack.ps1` 会自动探测 `WeFlow-Lite.exe` 与旧名 `WeFlow.exe`。
+3. 保持电脑版微信处于登录状态，启动 **WeFlow-Lite**，按界面引导连接账号并完成微信本地数据库解密。
+4. 在 WeFlow-Lite 设置中开启 **本地 HTTP API 服务**（默认监听 `http://127.0.0.1:5031`）。
+5. 若开启了 Access Token，请复制该 Token 备用（下一步写入 `wchat/.env` 的 `WEFLOW_API_TOKEN`）。
+6. 兼容说明：
    - 若同时提供 WS `5032`，`WindowsDriver` 优先走 WebSocket 实时推送；
-   - 若官方桌面版仅开放 HTTP `5031`（无 WS `5032`），`WindowsDriver` 默认已开启 `weflow_http_poll_fallback: true`，会自动按 1 秒间隔增量轮询新消息。
+   - 若桌面版仅开放 HTTP `5031`（无 WS `5032`），`WindowsDriver` 默认已开启 `weflow_http_poll_fallback: true`，会自动按 1 秒间隔增量轮询新消息。
 
-### 方案 B（无 GUI 命令行）：Go `chatlog`（HTTP `5030`）
+### 方案 B（备选，仅限已有归档 / 社区 Fork）：Go `chatlog`（HTTP `5030`）
 
-1. 从 `https://github.com/sjzar/chatlog` 下载 Windows 版 `chatlog.exe`，放到 `PATH` 中或放到本仓库的 `.build\tools\chatlog.exe`。
+> 原 `sjzar/chatlog` 仓库已被作者下线；仅当本地已有历史 `chatlog.exe` 二进制或兼容当前微信版本的社区 Fork 时使用此方案，否则请优先使用上方 **方案 A（WeFlow-Lite）**。
+
+1. 将 `chatlog.exe` 放到 `PATH` 中或放到本仓库的 `.build\tools\chatlog.exe`。
 2. 在 PowerShell 中提取密钥、解密数据库并启动 HTTP 服务：
    ```powershell
    chatlog key
@@ -187,8 +196,8 @@ platforms:
 .\scripts\win_stack.ps1 start
 # 若使用 chatlog 读端：
 # .\scripts\win_stack.ps1 start -ReadBackend chatlog
-# 如需自动拉起自定义路径的 WeFlow / chatlog：
-# .\scripts\win_stack.ps1 start -WeFlowExe "C:\Path\To\WeFlow.exe"
+# 如需自动拉起自定义路径的 WeFlow-Lite / chatlog：
+# .\scripts\win_stack.ps1 start -WeFlowExe "C:\Path\To\WeFlow-Lite.exe"
 # .\scripts\win_stack.ps1 start -ReadBackend chatlog -ChatlogExe "C:\Path\To\chatlog.exe"
 
 # 4. 检查各服务健康状态
@@ -264,7 +273,8 @@ git pull origin main
 
 | 现象 / 错误 | 原因 | 处理方式 |
 | --- | --- | --- |
-| `18790/v1/health` 返回 `online: false`，日志出现 `WinError 1225` | 读端（WeFlow `5031/5032` 或 `chatlog` `5030`）未启动或端口不一致 | 先启动 WeFlow 并开启 API 服务（或运行 `chatlog server`），再执行 `.\scripts\win_stack.ps1 stop && .\scripts\win_stack.ps1 start` |
+| `win_stack.ps1 doctor` 提示未检测到 `WeFlow-Lite.exe` / 找不到 WeFlow 安装包 | WeFlow 不是 pip/npm 包，且官方最新版已更名为 `WeFlow-Lite` | 前往 `https://github.com/hicccc77/WeFlow/releases` 下载 `WeFlow-Lite-<version>-x64-Setup.exe` 安装；若装在自定义目录，可在 `.env` 设置 `WEFLOW_EXE` 或传 `-WeFlowExe` |
+| `18790/v1/health` 返回 `online: false`，日志出现 `WinError 1225` | 读端（WeFlow-Lite `5031/5032` 或 `chatlog` `5030`）未启动或端口不一致 | 先启动 WeFlow-Lite 并开启本地 API 服务（或运行 `chatlog server`），再执行 `.\scripts\win_stack.ps1 stop && .\scripts\win_stack.ps1 start` |
 | WeFlow 开启了 API 但返回 `401` | WeFlow API 启用了 Access Token | 将 WeFlow 的 Token 写入 `.env` 的 `WEFLOW_API_TOKEN` 后重启栈 |
 | 发送返回 `409 DESKTOP_LOCKED` | 锁屏（`Win+L`）或 RDP 窗口最小化/断开导致无交互桌面 | 关闭自动锁屏，保持物理显示器、虚拟显示器或前台活跃交互会话 |
 | 发送返回 `422 WINDOW_TITLE_MISMATCH` | 切群后微信窗口内未找到 `expected_window_title` | 检查 `config/sessions.yaml` 的 `search_target` 与 `expected_window_title` 是否与群名一致，且无重名群 |

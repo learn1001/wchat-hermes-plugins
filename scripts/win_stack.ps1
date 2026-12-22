@@ -47,11 +47,20 @@ function Find-ReadBackendExe([string]$Kind) {
         $candidates = @()
         if ($WeFlowExe) { $candidates += $WeFlowExe }
         if ($env:WEFLOW_EXE) { $candidates += $env:WEFLOW_EXE }
-        $cmd = Get-Command "weflow" -ErrorAction SilentlyContinue
-        if ($cmd) { $candidates += $cmd.Source }
+        foreach ($cmdName in @("weflow-lite", "weflow")) {
+            $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
+            if ($cmd) { $candidates += $cmd.Source }
+        }
         if ($env:LOCALAPPDATA) {
+            $candidates += (Join-Path $env:LOCALAPPDATA "Programs\WeFlow-Lite\WeFlow-Lite.exe")
+            $candidates += (Join-Path $env:LOCALAPPDATA "WeFlow-Lite\WeFlow-Lite.exe")
+            $candidates += (Join-Path $env:LOCALAPPDATA "Programs\WeFlow\WeFlow-Lite.exe")
             $candidates += (Join-Path $env:LOCALAPPDATA "Programs\WeFlow\WeFlow.exe")
             $candidates += (Join-Path $env:LOCALAPPDATA "WeFlow\WeFlow.exe")
+        }
+        if ($env:ProgramFiles) {
+            $candidates += (Join-Path $env:ProgramFiles "WeFlow-Lite\WeFlow-Lite.exe")
+            $candidates += (Join-Path $env:ProgramFiles "WeFlow\WeFlow.exe")
         }
         foreach ($c in $candidates) {
             if ($c -and (Test-Path $c)) { return $c }
@@ -100,8 +109,8 @@ function Cmd-Doctor {
 
     $wfExe = Find-ReadBackendExe "weflow"
     $clExe = Find-ReadBackendExe "chatlog"
-    if ($wfExe) { Write-Host "[OK] WeFlow executable found: $wfExe" } else { Write-Host "[INFO] WeFlow.exe not auto-detected (set WEFLOW_EXE or -WeFlowExe if installed elsewhere)" }
-    if ($clExe) { Write-Host "[OK] chatlog executable found: $clExe" } else { Write-Host "[INFO] chatlog.exe not auto-detected (set CHATLOG_EXE or -ChatlogExe if using chatlog)" }
+    if ($wfExe) { Write-Host "[OK] WeFlow / WeFlow-Lite executable found: $wfExe" } else { Write-Host "[INFO] WeFlow-Lite.exe / WeFlow.exe not auto-detected (download WeFlow-Lite-<ver>-x64-Setup.exe from https://github.com/hicccc77/WeFlow/releases or set WEFLOW_EXE / -WeFlowExe)" }
+    if ($clExe) { Write-Host "[OK] chatlog executable found: $clExe" } else { Write-Host "[INFO] chatlog.exe not auto-detected (optional; set CHATLOG_EXE or -ChatlogExe if using chatlog)" }
 
     $ports = @(
         @{ Port = 5030; Label = "chatlog HTTP read backend" },
@@ -119,8 +128,9 @@ function Cmd-Doctor {
     }
     if (-not $readUp) {
         Write-Host "[WARN] No read backend listening on 5030 (chatlog) or 5031/5032 (WeFlow). Official WeChat alone only supports sending."
-        Write-Host "       Next step Option A (WeFlow): Install/open WeFlow (https://github.com/hicccc77/WeFlow), decrypt DB, enable Settings -> API Service (port 5031)."
-        Write-Host "       Next step Option B (chatlog): Run 'chatlog key && chatlog decrypt && chatlog server' (port 5030), then start with '-ReadBackend chatlog'."
+        Write-Host "       Next step Option A (WeFlow-Lite, standalone Windows installer — not a pip/npm package):"
+        Write-Host "         Download WeFlow-Lite-<version>-x64-Setup.exe from https://github.com/hicccc77/WeFlow/releases, install & open it, decrypt DB, enable Settings -> API Service (port 5031)."
+        Write-Host "       Next step Option B (chatlog, if you already have chatlog.exe): Run 'chatlog key && chatlog decrypt && chatlog server' (port 5030), then start with '-ReadBackend chatlog'."
     }
 }
 
@@ -178,11 +188,11 @@ switch ($Command) {
         } elseif ($effectiveBackend -eq "weflow" -and -not (Test-PortListening 5031)) {
             $wfExe = Find-ReadBackendExe "weflow"
             if ($wfExe) {
-                Write-Host "[INFO] Launching WeFlow ($wfExe) — ensure Settings -> API Service is enabled on port 5031."
+                Write-Host "[INFO] Launching WeFlow-Lite ($wfExe) — ensure Settings -> API Service is enabled on port 5031."
                 Start-Process -FilePath $wfExe | Out-Null
                 Start-Sleep -Seconds 2
             } else {
-                Write-Host "[WARN] WeFlow HTTP (5031) is not listening. Install/start WeFlow (https://github.com/hicccc77/WeFlow) and enable API Service, or switch to -ReadBackend chatlog."
+                Write-Host "[WARN] WeFlow HTTP (5031) is not listening and WeFlow-Lite.exe was not found. Download WeFlow-Lite-<version>-x64-Setup.exe from https://github.com/hicccc77/WeFlow/releases and enable API Service, or switch to -ReadBackend chatlog."
             }
         }
 

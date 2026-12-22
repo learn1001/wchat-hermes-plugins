@@ -191,9 +191,9 @@ macOS 联调需配合辅助功能（Accessibility）权限、WeFlow 读端及 `W
 
 Windows 相关代码**全部位于本仓库内，零依赖 macOS 第三方仓库**：
 - **写端（发消息）**：使用仓库内置 `windows_sender`（`127.0.0.1:5034`），直接通过 Win32 `OpenInputDesktop` 拦截锁屏/RDP 断开状态，并用 `uiautomation` 严格校验 `expectedWindowTitle` 后发送消息。
-- **读端（收消息）**：对接 Windows 本机微信数据库读取服务（二选一）：
-  - **Windows 版 WeFlow**（默认 `http://127.0.0.1:5031` + `ws://127.0.0.1:5032/ws`）
-  - **Windows 版 Go `chatlog`**（默认 `http://127.0.0.1:5030`）
+- **读端（收消息）**：需在 Windows 本机单独安装微信数据库读取服务（**不是 pip/npm 包**，推荐 WeFlow-Lite）：
+  - **Windows 版 WeFlow-Lite（推荐）**：从 [WeFlow Releases](https://github.com/hicccc77/WeFlow/releases) 下载 `WeFlow-Lite-<version>-x64-Setup.exe` 安装并开启本地 HTTP API（默认 `http://127.0.0.1:5031`，仅开 HTTP 无 WS 时自动增量轮询兜底）
+  - **Windows 版 Go `chatlog`（备选）**：若本地已有 `chatlog.exe` 归档或社区 Fork，可对接默认 `http://127.0.0.1:5030`（原上游仓库已下线）
 
 PowerShell 一键管理命令：
 

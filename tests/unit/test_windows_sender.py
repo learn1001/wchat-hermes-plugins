@@ -160,6 +160,8 @@ def test_win_stack_ps1_avoids_powershell_automatic_args_param() -> None:
     assert "[string]$ReadBackend" in content
     assert "[string]$WeFlowExe" in content
     assert "[string]$ChatlogExe" in content
+    assert "WeFlow-Lite.exe" in content
+    assert "hicccc77/WeFlow/releases" in content
 
 
 def test_windows_header_title_verification_blocks_sidebar_searchbox_and_substring() -> None:
