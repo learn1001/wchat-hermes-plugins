@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Windows WeChat Bridge + Hermes operational helper script.
 #>
@@ -10,7 +10,11 @@ param(
     [string]$Arg1 = "",
     [Parameter(Position = 2)]
     [string]$Arg2 = "",
-    [string]$Profile = ""
+    [string]$Profile = "",
+    [ValidateSet("", "weflow", "chatlog")]
+    [string]$ReadBackend = "",
+    [string]$WeFlowExe = "",
+    [string]$ChatlogExe = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,6 +42,42 @@ function Import-DotEnv([string]$Path) {
     }
 }
 
+function Find-ReadBackendExe([string]$Kind) {
+    if ($Kind -eq "weflow") {
+        $candidates = @()
+        if ($WeFlowExe) { $candidates += $WeFlowExe }
+        if ($env:WEFLOW_EXE) { $candidates += $env:WEFLOW_EXE }
+        $cmd = Get-Command "weflow" -ErrorAction SilentlyContinue
+        if ($cmd) { $candidates += $cmd.Source }
+        if ($env:LOCALAPPDATA) {
+            $candidates += (Join-Path $env:LOCALAPPDATA "Programs\WeFlow\WeFlow.exe")
+            $candidates += (Join-Path $env:LOCALAPPDATA "WeFlow\WeFlow.exe")
+        }
+        foreach ($c in $candidates) {
+            if ($c -and (Test-Path $c)) { return $c }
+        }
+        return ""
+    }
+    $candidates = @()
+    if ($ChatlogExe) { $candidates += $ChatlogExe }
+    if ($env:CHATLOG_EXE) { $candidates += $env:CHATLOG_EXE }
+    $cmd = Get-Command "chatlog" -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates += $cmd.Source }
+    $candidates += (Join-Path $BuildDir "tools\chatlog.exe")
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c)) { return $c }
+    }
+    return ""
+}
+
+function Test-PortListening([int]$Port) {
+    try {
+        return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+    } catch {
+        return $false
+    }
+}
+
 function Cmd-Doctor {
     Write-Host "=== Windows Stack Doctor ==="
     $py = Get-VenvPython
@@ -58,6 +98,11 @@ function Cmd-Doctor {
         Write-Host "[WARN] Python dependency probe failed: $_"
     }
 
+    $wfExe = Find-ReadBackendExe "weflow"
+    $clExe = Find-ReadBackendExe "chatlog"
+    if ($wfExe) { Write-Host "[OK] WeFlow executable found: $wfExe" } else { Write-Host "[INFO] WeFlow.exe not auto-detected (set WEFLOW_EXE or -WeFlowExe if installed elsewhere)" }
+    if ($clExe) { Write-Host "[OK] chatlog executable found: $clExe" } else { Write-Host "[INFO] chatlog.exe not auto-detected (set CHATLOG_EXE or -ChatlogExe if using chatlog)" }
+
     $ports = @(
         @{ Port = 5030; Label = "chatlog HTTP read backend" },
         @{ Port = 5031; Label = "WeFlow HTTP read backend" },
@@ -67,18 +112,15 @@ function Cmd-Doctor {
     )
     $readUp = $false
     foreach ($p in $ports) {
-        $listening = $false
-        try {
-            $listening = [bool](Get-NetTCPConnection -LocalPort $p.Port -State Listen -ErrorAction SilentlyContinue)
-        } catch {
-            $listening = $false
-        }
+        $listening = Test-PortListening $p.Port
         $tag = if ($listening) { "[OK] listening" } else { "[INFO] not listening" }
         Write-Host ("    port {0,-5} ({1}): {2}" -f $p.Port, $p.Label, $tag)
         if ($listening -and ($p.Port -in 5030, 5031, 5032)) { $readUp = $true }
     }
     if (-not $readUp) {
-        Write-Host "[WARN] No read backend listening on 5030 (chatlog) or 5031/5032 (WeFlow). Official WeChat alone only supports sending; start WeFlow or chatlog to receive messages."
+        Write-Host "[WARN] No read backend listening on 5030 (chatlog) or 5031/5032 (WeFlow). Official WeChat alone only supports sending."
+        Write-Host "       Next step Option A (WeFlow): Install/open WeFlow (https://github.com/hicccc77/WeFlow), decrypt DB, enable Settings -> API Service (port 5031)."
+        Write-Host "       Next step Option B (chatlog): Run 'chatlog key && chatlog decrypt && chatlog server' (port 5030), then start with '-ReadBackend chatlog'."
     }
 }
 
@@ -116,17 +158,50 @@ switch ($Command) {
     "start" {
         Import-DotEnv (Join-Path $WchatRoot ".env")
         [Environment]::SetEnvironmentVariable("WCHAT_BRIDGE_CONFIG", (Join-Path $WchatRoot "config\bridge.windows.yaml"), "Process")
+        $effectiveBackend = if ($ReadBackend) { $ReadBackend } elseif ($env:WCHAT_WINDOWS_READ_BACKEND) { $env:WCHAT_WINDOWS_READ_BACKEND } else { "weflow" }
+        if ($ReadBackend) {
+            [Environment]::SetEnvironmentVariable("WCHAT_WINDOWS_READ_BACKEND", $ReadBackend, "Process")
+        }
+
+        if ($effectiveBackend -eq "chatlog" -and -not (Test-PortListening 5030)) {
+            $clExe = Find-ReadBackendExe "chatlog"
+            if ($clExe) {
+                $clPidFile = Join-Path $PidDir "chatlog.pid"
+                $clOut = Join-Path $LogDir "chatlog.out.log"
+                $clErr = Join-Path $LogDir "chatlog.err.log"
+                $clProc = Start-Process -FilePath $clExe -ArgumentList @("server") -WorkingDirectory $WchatRoot -RedirectStandardOutput $clOut -RedirectStandardError $clErr -PassThru -WindowStyle Hidden
+                Set-Content -Path $clPidFile -Value $clProc.Id
+                Write-Host "[chatlog] started server (pid $($clProc.Id))"
+            } else {
+                Write-Host "[WARN] chatlog mode selected but port 5030 is not listening and chatlog.exe was not found."
+            }
+        } elseif ($effectiveBackend -eq "weflow" -and -not (Test-PortListening 5031)) {
+            $wfExe = Find-ReadBackendExe "weflow"
+            if ($wfExe) {
+                Write-Host "[INFO] Launching WeFlow ($wfExe) — ensure Settings -> API Service is enabled on port 5031."
+                Start-Process -FilePath $wfExe | Out-Null
+                Start-Sleep -Seconds 2
+            } else {
+                Write-Host "[WARN] WeFlow HTTP (5031) is not listening. Install/start WeFlow (https://github.com/hicccc77/WeFlow) and enable API Service, or switch to -ReadBackend chatlog."
+            }
+        }
+
         Start-Bg "windows_sender" @("-m", "windows_sender")
         Start-Bg "bridge_core" @("-m", "bridge_core")
         Start-Sleep -Seconds 2
-        Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/health" | ConvertTo-Json -Compress
+        $health = Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/health"
+        $health | ConvertTo-Json -Compress
+        if (-not $health.online) {
+            Write-Host "[WARN] Bridge Core and windows_sender are running, but read backend ($effectiveBackend) is NOT online (online=false). Messages cannot be received until WeFlow (5031/5032) or chatlog (5030) is active."
+        }
     }
     "stop" {
         Stop-Bg "bridge_core"
         Stop-Bg "windows_sender"
+        Stop-Bg "chatlog"
     }
     "status" {
-        foreach ($url in @("http://127.0.0.1:5034/health", "http://127.0.0.1:18790/v1/health")) {
+        foreach ($url in @("http://127.0.0.1:5030/api/v1/session?limit=1&format=json", "http://127.0.0.1:5031/health", "http://127.0.0.1:5034/health", "http://127.0.0.1:18790/v1/health")) {
             try {
                 $r = Invoke-RestMethod -Uri $url -TimeoutSec 3
                 Write-Host "$url => $($r | ConvertTo-Json -Compress)"

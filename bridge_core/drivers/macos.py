@@ -135,7 +135,12 @@ class MacOSDriver:
         async def _loop() -> None:
             while not self._stopped:
                 try:
-                    async with websockets.connect(self.weflow_ws_url, ping_interval=20, ping_timeout=10) as ws:
+                    async with websockets.connect(
+                        self.weflow_ws_url,
+                        proxy=None,
+                        ping_interval=20,
+                        ping_timeout=10,
+                    ) as ws:
                         self._ws_connected = True
                         if self.subscribed_sessions:
                             await ws.send(json.dumps({"type": "subscribe", "sessions": self.subscribed_sessions}))

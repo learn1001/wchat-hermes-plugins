@@ -24,9 +24,31 @@ uv pip install --python .venv\Scripts\python.exe -e ".[windows]"
 # python -m venv .venv
 # .\.venv\Scripts\pip.exe install -e ".[windows]"
 
-# 2. 登录 Windows 微信客户端，并单独启动 WeFlow（5031/5032）或 chatlog（5030）
-#    注意：仅安装官方微信客户端时可以发消息，但没有消息读端；必须启动 WeFlow 或 chatlog 才能收群消息。
-# 3. 准备 .env（参考 .env.example），填写 BRIDGE_API_TOKEN、TYPESAFE_API_KEY、MY_WXID、WINDOWS_SENDER_TOKEN
+# 2. 登录 Windows 微信客户端，并单独准备一个消息读端（二选一，必选）
+#    注意：仅安装官方微信客户端时，windows_sender 可以发消息，但官方微信本身不暴露消息读取接口；
+#    必须运行 WeFlow 或 Go chatlog 作为本地读端，才能把微信群消息推送到 Hermes。
+
+## 方案 A（推荐）：安装并启动 Windows 版 WeFlow（HTTP 5031 / WS 5032）
+1. 从官方仓库下载安装 Windows 版 WeFlow：`https://github.com/hicccc77/WeFlow`
+2. 打开 WeFlow 完成本机微信数据库解密与初始化。
+3. 在 WeFlow 客户端内打开 **设置 → API 服务 → 启动服务**（默认监听 `http://127.0.0.1:5031`）。
+4. 若 WeFlow API 服务开启了 Access Token，请将该 Token 写入 `wchat/.env` 的 `WEFLOW_API_TOKEN`。
+5. 说明：若使用的 WeFlow 桌面版仅暴露 HTTP `5031` 而未开启 WS `5032`，`WindowsDriver` 会自动启用 `weflow_http_poll_fallback` 增量轮询接收新消息；若有 `5032` WS 则优先走实时推送。
+
+## 方案 B（纯命令行 / 无 GUI）：安装并启动 Go chatlog（HTTP 5030）
+1. 从 `https://github.com/sjzar/chatlog` 下载 `chatlog.exe`（可放到 PATH 或 `.build\tools\chatlog.exe`）。
+2. 按序提取密钥、解密数据库并启动本地 HTTP 服务：
+   ```powershell
+   chatlog key
+   chatlog decrypt
+   chatlog server   # 默认监听 http://127.0.0.1:5030
+   ```
+3. 启动 Bridge 时指定 `-ReadBackend chatlog`（或在 `.env` 设置 `WCHAT_WINDOWS_READ_BACKEND=chatlog`）：
+   ```powershell
+   .\scripts\win_stack.ps1 start -ReadBackend chatlog
+   ```
+
+# 3. 准备 wchat/.env（参考 .env.example），填写 BRIDGE_API_TOKEN、TYPESAFE_API_KEY、MY_WXID、WINDOWS_SENDER_TOKEN（以及可选 WEFLOW_API_TOKEN）
 ```
 
 ### 端口一览

@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from typing import Optional
 
 import httpx
 
 from bridge_core.app import BridgeRuntime
-from bridge_core.config import BridgeConfig, DriverConfig, SendPolicyConfig, ServerConfig, WindowsDriverConfig
+from bridge_core.config import BridgeConfig, DriverConfig, SendPolicyConfig, ServerConfig, WindowsDriverConfig, load_bridge_config
 from bridge_core.drivers._weflow_common import normalize_weflow_chatlab_messages, normalize_weflow_ws_message
 from bridge_core.drivers.windows import WindowsDriver
 from bridge_core.models import ChatType, DeliveryState, NormalizedMessage, SendTextRequest, SessionBinding
@@ -312,3 +313,100 @@ async def test_windows_driver_ignores_broken_proxy_env_and_preserves_weflow_ment
     assert chatlab_msgs[0].is_self is True
     assert chatlab_msgs[0].mentions == ["Alice"]
     assert chatlab_msgs[0].mention_me is False
+
+
+async def test_windows_driver_weflow_token_health_fallback_and_http_polling(tmp_path: Path, monkeypatch) -> None:
+    room_id = "888@chatroom"
+    auth_seen: list[tuple[Optional[str], Optional[str]]] = []
+    poll_round = {"step": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith("http://weflow.local"):
+            auth_seen.append((request.headers.get("Authorization"), request.headers.get("X-API-Key")))
+        if url == "http://weflow.local/health":
+            return httpx.Response(404)
+        if url.startswith("http://weflow.local/api/v1/sessions"):
+            return httpx.Response(200, json={"sessions": [{"username": room_id, "displayName": "WinHttp群"}]})
+        if url.startswith("http://weflow.local/api/v1/messages"):
+            if poll_round["step"] == 0:
+                return httpx.Response(
+                    200,
+                    json={
+                        "members": [],
+                        "messages": [
+                            {
+                                "sender": "wxid_a",
+                                "timestamp": 1700001000,
+                                "type": 0,
+                                "content": "历史边界",
+                                "platformMessageId": "wf_1",
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "members": [],
+                    "messages": [
+                        {
+                            "sender": "wxid_a",
+                            "timestamp": 1700001000,
+                            "type": 0,
+                            "content": "历史边界",
+                            "platformMessageId": "wf_1",
+                        },
+                        {
+                            "sender": "wxid_a",
+                            "timestamp": 1700001005,
+                            "type": 0,
+                            "content": "@Hermes助手 HTTP轮询新消息",
+                            "platformMessageId": "wf_2",
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(200, json={"status": "ok", "desktop_locked": False, "interactive": True, "wechat_running": True})
+
+    driver = WindowsDriver(
+        read_backend="weflow",
+        weflow_http_url="http://weflow.local",
+        weflow_token="wf_secret_tok",
+        sender_url="http://sender.local",
+        subscribed_sessions=[room_id],
+        http_transport=httpx.MockTransport(handler),
+    )
+
+    acc = await driver.get_account_status()
+    assert acc.online is True
+    assert ("Bearer wf_secret_tok", "wf_secret_tok") in auth_seen
+
+    received: list[NormalizedMessage] = []
+
+    async def _on_msg(m: NormalizedMessage) -> None:
+        received.append(m)
+
+    await driver.poll_weflow_once(_on_msg)
+    assert received == []
+
+    poll_round["step"] = 1
+    await driver.poll_weflow_once(_on_msg)
+    assert len(received) == 1
+    assert received[0].platform_message_id == "wf_2"
+    assert "HTTP轮询新消息" in received[0].content
+    await driver._http.aclose()
+
+    # Verify env overrides in load_bridge_config
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    bridge_yaml = tmp_path / "bridge.windows.yaml"
+    bridge_yaml.write_text("driver:\n  type: windows\n", encoding="utf-8")
+    sessions_yaml = tmp_path / "sessions.yaml"
+    sessions_yaml.write_text("sessions: []\n", encoding="utf-8")
+
+    monkeypatch.setenv("WEFLOW_API_TOKEN", "env_wf_tok")
+    monkeypatch.setenv("WCHAT_WINDOWS_READ_BACKEND", "chatlog")
+    cfg = load_bridge_config(bridge_yaml=bridge_yaml, sessions_yaml=sessions_yaml, env_file=env_file)
+    assert cfg.driver.windows.weflow_token == "env_wf_tok"
+    assert cfg.driver.windows.read_backend == "chatlog"

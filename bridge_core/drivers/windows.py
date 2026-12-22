@@ -68,6 +68,9 @@ class WindowsDriver:
         read_backend: Literal["weflow", "chatlog"] = "weflow",
         weflow_http_url: str = "http://127.0.0.1:5031",
         weflow_ws_url: str = "ws://127.0.0.1:5032",
+        weflow_token: str = "",
+        weflow_http_poll_fallback: bool = True,
+        weflow_poll_interval_ms: int = 1000,
         chatlog_http_url: str = "http://127.0.0.1:5030",
         chatlog_poll_interval_ms: int = 800,
         sender_url: str = "http://127.0.0.1:5034",
@@ -82,6 +85,9 @@ class WindowsDriver:
         self.read_backend = read_backend
         self.weflow_http_url = weflow_http_url.rstrip("/")
         self.weflow_ws_url = weflow_ws_url
+        self.weflow_token = weflow_token.strip()
+        self.weflow_http_poll_fallback = weflow_http_poll_fallback
+        self.weflow_poll_interval_s = max(0.2, weflow_poll_interval_ms / 1000.0)
         self.chatlog_http_url = chatlog_http_url.rstrip("/")
         self.chatlog_poll_interval_s = max(0.15, chatlog_poll_interval_ms / 1000.0)
         self.sender_url = sender_url.rstrip("/")
@@ -100,6 +106,7 @@ class WindowsDriver:
         self._stopped = False
         self._realtime_connected = False
         self._chatlog_seen_seq: dict[str, int] = {}
+        self._weflow_seen_seq: dict[str, int] = {}
 
     async def start(self) -> None:
         self._stopped = False
@@ -116,6 +123,14 @@ class WindowsDriver:
 
     def _sender_headers(self) -> dict[str, str]:
         return {"X-Sender-Token": self.sender_token} if self.sender_token else {}
+
+    def _weflow_headers(self) -> dict[str, str]:
+        if not self.weflow_token:
+            return {}
+        return {
+            "Authorization": f"Bearer {self.weflow_token}",
+            "X-API-Key": self.weflow_token,
+        }
 
     def _normalize_chatlog_item(self, session_id: str, item: dict[str, Any]) -> NormalizedMessage:
         raw_type = int(item.get("type") if item.get("type") is not None else 1)
@@ -143,8 +158,21 @@ class WindowsDriver:
         read_ok = False
         try:
             if self.read_backend == "weflow":
-                r = await self._http.get(f"{self.weflow_http_url}/health")
-                read_ok = r.status_code == 200 and r.json().get("status") == "ok"
+                headers = self._weflow_headers()
+                r = await self._http.get(f"{self.weflow_http_url}/health", headers=headers)
+                if r.status_code == 200:
+                    try:
+                        data = r.json()
+                        read_ok = data.get("status") == "ok" if isinstance(data, dict) and "status" in data else True
+                    except Exception:
+                        read_ok = True
+                elif r.status_code == 404:
+                    r2 = await self._http.get(
+                        f"{self.weflow_http_url}/api/v1/sessions",
+                        params={"limit": 1},
+                        headers=headers,
+                    )
+                    read_ok = r2.status_code == 200
             else:
                 r = await self._http.get(f"{self.chatlog_http_url}/api/v1/session", params={"limit": 1, "format": "json"})
                 read_ok = r.status_code == 200
@@ -183,6 +211,7 @@ class WindowsDriver:
             resp = await self._http.get(
                 f"{self.weflow_http_url}/api/v1/sessions",
                 params={"keyword": keyword, "limit": limit},
+                headers=self._weflow_headers(),
             )
             resp.raise_for_status()
             return list(resp.json().get("sessions", []))
@@ -209,6 +238,7 @@ class WindowsDriver:
             resp = await self._http.get(
                 f"{self.weflow_http_url}/api/v1/contacts",
                 params={"keyword": keyword, "limit": limit},
+                headers=self._weflow_headers(),
             )
             resp.raise_for_status()
             return list(resp.json().get("contacts", []))
@@ -227,6 +257,7 @@ class WindowsDriver:
             resp = await self._http.get(
                 f"{self.weflow_http_url}/api/v1/messages",
                 params={"talker": session_id, "limit": limit, "offset": offset, "chatlab": 1},
+                headers=self._weflow_headers(),
             )
             resp.raise_for_status()
             return normalize_weflow_chatlab_messages(session_id, resp.json(), my_wxid=self.my_wxid, offset=offset)
@@ -245,6 +276,7 @@ class WindowsDriver:
             resp = await self._http.get(
                 f"{self.weflow_http_url}/api/v1/messages",
                 params={"talker": session_id, "limit": 1, "offset": 0, "chatlab": 1},
+                headers=self._weflow_headers(),
             )
             resp.raise_for_status()
             return list(resp.json().get("members", []))
@@ -269,10 +301,38 @@ class WindowsDriver:
         else:
             self._sub_task = asyncio.create_task(self._chatlog_poll_loop(on_message))
 
+    async def _poll_sessions_once(
+        self,
+        seen_seq: dict[str, int],
+        on_message: Callable[[NormalizedMessage], Awaitable[None]],
+    ) -> None:
+        for sid in self.subscribed_sessions:
+            msgs = await self.get_messages(sid, limit=20, offset=0)
+            last_seq = seen_seq.get(sid)
+            if last_seq is None:
+                seen_seq[sid] = max((m.sort_seq for m in msgs), default=0)
+                continue
+            fresh = [m for m in msgs if m.sort_seq > last_seq]
+            fresh.sort(key=lambda m: m.sort_seq)
+            for msg in fresh:
+                seen_seq[sid] = max(seen_seq[sid], msg.sort_seq)
+                await on_message(msg)
+
+    async def poll_weflow_once(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
+        """Single HTTP poll cycle over subscribed sessions when WeFlow WS is unavailable."""
+        await self._poll_sessions_once(self._weflow_seen_seq, on_message)
+
     async def _weflow_ws_loop(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
+        ws_headers = self._weflow_headers() or None
         while not self._stopped:
             try:
-                async with websockets.connect(self.weflow_ws_url, ping_interval=20, ping_timeout=10) as ws:
+                async with websockets.connect(
+                    self.weflow_ws_url,
+                    additional_headers=ws_headers,
+                    proxy=None,
+                    ping_interval=20,
+                    ping_timeout=10,
+                ) as ws:
                     self._realtime_connected = True
                     if self.subscribed_sessions:
                         await ws.send(json.dumps({"type": "subscribe", "sessions": self.subscribed_sessions}))
@@ -293,23 +353,29 @@ class WindowsDriver:
                 break
             except Exception as exc:
                 self._realtime_connected = False
-                logger.warning("Windows WeFlow WS disconnected (%s); reconnecting in 2s", exc)
-                await asyncio.sleep(2.0)
+                if not self.weflow_http_poll_fallback:
+                    logger.warning("Windows WeFlow WS disconnected (%s); reconnecting in 2s", exc)
+                    await asyncio.sleep(2.0)
+                    continue
+                logger.info("Windows WeFlow WS unavailable (%s); polling WeFlow HTTP for 15s", exc)
+                cycles = max(1, int(15.0 / self.weflow_poll_interval_s))
+                for _ in range(cycles):
+                    if self._stopped:
+                        break
+                    try:
+                        await self.poll_weflow_once(on_message)
+                        self._realtime_connected = True
+                    except asyncio.CancelledError:
+                        return
+                    except Exception as poll_exc:
+                        self._realtime_connected = False
+                        logger.debug("WeFlow HTTP fallback poll error (%s)", poll_exc)
+                    await asyncio.sleep(self.weflow_poll_interval_s)
         self._realtime_connected = False
 
     async def poll_chatlog_once(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
         """Single poll cycle over subscribed sessions for chatlog read backend."""
-        for sid in self.subscribed_sessions:
-            msgs = await self.get_messages(sid, limit=20, offset=0)
-            last_seq = self._chatlog_seen_seq.get(sid)
-            if last_seq is None:
-                self._chatlog_seen_seq[sid] = max((m.sort_seq for m in msgs), default=0)
-                continue
-            fresh = [m for m in msgs if m.sort_seq > last_seq]
-            fresh.sort(key=lambda m: m.sort_seq)
-            for msg in fresh:
-                self._chatlog_seen_seq[sid] = max(self._chatlog_seen_seq[sid], msg.sort_seq)
-                await on_message(msg)
+        await self._poll_sessions_once(self._chatlog_seen_seq, on_message)
 
     async def _chatlog_poll_loop(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
         while not self._stopped:

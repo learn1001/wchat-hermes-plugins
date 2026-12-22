@@ -151,3 +151,6 @@ def test_win_stack_ps1_avoids_powershell_automatic_args_param() -> None:
     content = ps1.read_text(encoding="utf-8")
     assert "function Start-Bg([string]$Name, [string[]]$PythonArgs)" in content
     assert "[string[]]$Args)" not in content
+    assert "[string]$ReadBackend" in content
+    assert "[string]$WeFlowExe" in content
+    assert "[string]$ChatlogExe" in content

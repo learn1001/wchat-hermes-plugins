@@ -112,7 +112,10 @@ class BridgeClient:
         return resp.json()
 
     async def iter_events(self, after_seq: int = 0) -> AsyncIterator[dict[str, Any]]:
-        async with websockets.connect(self.ws_url(after_seq=after_seq), ping_interval=20, ping_timeout=10) as ws:
+        ws_kwargs: dict[str, Any] = {"ping_interval": 20, "ping_timeout": 10}
+        if not self._http.trust_env:
+            ws_kwargs["proxy"] = None
+        async with websockets.connect(self.ws_url(after_seq=after_seq), **ws_kwargs) as ws:
             async for raw in ws:
                 try:
                     yield json.loads(raw)
