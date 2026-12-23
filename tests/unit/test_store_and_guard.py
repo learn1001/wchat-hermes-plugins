@@ -93,7 +93,12 @@ def test_guard_allowlist_and_unique_search_target(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Ambiguous search_target"):
         validate_sessions([b1, b2])
 
-    guard = BridgeGuard([b1], allow_file_roots=[str(tmp_path)])
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("secret", encoding="utf-8")
+
+    guard = BridgeGuard([b1], allow_file_roots=[str(allowed_dir)])
     assert guard.require_read("123@chatroom").session_id == "123@chatroom"
     with pytest.raises(GuardError) as exc_info:
         guard.require_read("unknown@chatroom")
@@ -103,12 +108,22 @@ def test_guard_allowlist_and_unique_search_target(tmp_path: Path) -> None:
         guard.require_send("123@chatroom")
     assert exc_send.value.error_code == "FORBIDDEN_SESSION"
 
-    allowed_file = tmp_path / "report.txt"
+    allowed_file = allowed_dir / "report.txt"
     allowed_file.write_text("ok", encoding="utf-8")
     assert guard.validate_file_path(str(allowed_file)) == allowed_file.resolve()
+
+    # Cross-platform: both existing and nonexistent paths outside allow_file_roots must return FORBIDDEN_FILE_PATH
     with pytest.raises(GuardError) as exc_path:
-        guard.validate_file_path("/etc/hosts")
+        guard.validate_file_path(str(outside_file))
     assert exc_path.value.error_code == "FORBIDDEN_FILE_PATH"
+
+    with pytest.raises(GuardError) as exc_missing_outside:
+        guard.validate_file_path(str(tmp_path / "does_not_exist.txt"))
+    assert exc_missing_outside.value.error_code == "FORBIDDEN_FILE_PATH"
+
+    with pytest.raises(GuardError) as exc_missing_inside:
+        guard.validate_file_path(str(allowed_dir / "missing.txt"))
+    assert exc_missing_inside.value.error_code == "FILE_NOT_FOUND"
 
 
 def test_store_event_replay_after_seq(tmp_path: Path) -> None:

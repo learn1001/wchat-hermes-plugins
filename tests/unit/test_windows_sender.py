@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import threading
 from pathlib import Path
 
@@ -7,9 +8,17 @@ from fastapi.testclient import TestClient
 
 from windows_sender.backend import (
     DesktopState,
+    TitleVerifyResult,
+    Win32UIABackend,
     _com_thread_scope,
+    _compute_chat_header_rect,
+    _configure_win32_prototypes,
+    _encode_bgra_to_png,
+    _match_header_ocr_lines,
     _matches_chat_header_title,
+    _normalize_ocr_line,
     _verify_title_in_uia_tree,
+    _verify_title_with_uia_and_ocr,
     _with_com_thread,
 )
 from windows_sender.server import create_sender_app
@@ -240,3 +249,178 @@ def test_windows_sender_requires_expected_title_and_returns_unknown_on_post_past
         body = r_unk.json()
         assert body["executed"] is None
         assert body["error_code"] == "UI_STATE_UNKNOWN"
+
+
+def test_win32_64bit_clipboard_prototypes_and_high_pointer_address() -> None:
+    class _Fn:
+        def __init__(self, impl):
+            self._impl = impl
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    buf = ctypes.create_string_buffer(256)
+    real_addr = ctypes.addressof(buf)
+    high_64bit_hglobal = 0x000001A2B3C4D5E0  # > 32-bit INT_MAX; overflows without c_void_p
+    seen: dict[str, object] = {}
+
+    class _FakeKernel32:
+        GlobalAlloc = _Fn(lambda flags, size: high_64bit_hglobal)
+        GlobalLock = _Fn(lambda h: seen.setdefault("locked_h", h) and real_addr)
+        GlobalUnlock = _Fn(lambda h: seen.setdefault("unlocked_h", h) and 1)
+        GlobalFree = _Fn(lambda h: seen.setdefault("freed_h", h) and None)
+
+    class _FakeUser32:
+        OpenClipboard = _Fn(lambda hwnd: 1)
+        EmptyClipboard = _Fn(lambda: 1)
+        SetClipboardData = _Fn(lambda fmt, h: seen.setdefault("clip_h", h) and h)
+        CloseClipboard = _Fn(lambda: 1)
+        OpenInputDesktop = _Fn(lambda *a: 1)
+        CloseDesktop = _Fn(lambda *a: 1)
+        GetUserObjectInformationW = _Fn(lambda *a: 1)
+        GetForegroundWindow = _Fn(lambda: 1)
+        IsIconic = _Fn(lambda *a: 0)
+        IsWindowVisible = _Fn(lambda *a: 1)
+        ShowWindow = _Fn(lambda *a: 1)
+        GetWindowRect = _Fn(lambda *a: 1)
+        GetWindowDC = _Fn(lambda *a: 1)
+        GetDC = _Fn(lambda *a: 1)
+        ReleaseDC = _Fn(lambda *a: 1)
+        PrintWindow = _Fn(lambda *a: 1)
+
+    u32, k32 = _FakeUser32(), _FakeKernel32()
+    _configure_win32_prototypes(u32, k32)
+    assert k32.GlobalAlloc.restype is ctypes.c_void_p
+    assert k32.GlobalLock.argtypes == [ctypes.c_void_p]
+    assert k32.GlobalLock.restype is ctypes.c_void_p
+    assert u32.SetClipboardData.argtypes == [ctypes.c_uint, ctypes.c_void_p]
+    assert u32.SetClipboardData.restype is ctypes.c_void_p
+
+    # Invoke _set_clipboard_text on a headless instance with our 64-bit fake DLLs
+    backend = object.__new__(Win32UIABackend)
+    backend._user32 = u32
+    backend._kernel32 = k32
+    backend._set_clipboard_text("机器人测试")
+    assert seen["locked_h"] == high_64bit_hglobal
+    assert seen["unlocked_h"] == high_64bit_hglobal
+    assert seen["clip_h"] == high_64bit_hglobal
+    written = buf.raw[: len("机器人测试".encode("utf-16-le"))].decode("utf-16-le")
+    assert written == "机器人测试"
+
+
+def test_wechat42_qt_opaque_window_header_ocr_verification_and_fail_closed() -> None:
+    class _Rect:
+        def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+            self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+    class _QtCtrl:
+        def __init__(self, name: str, cls: str, ctrl_type: str, rect: _Rect, children=None) -> None:
+            self.Name = name
+            self.ClassName = cls
+            self.ControlTypeName = ctrl_type
+            self.BoundingRectangle = rect
+            self._children = children or []
+
+        def GetChildren(self):
+            return self._children
+
+    # Exact UIA tree observed on Windows WeChat 4.2.1.57 (GPU self-drawn MMUIRenderSubWindowHW)
+    qt_win = _QtCtrl(
+        "微信",
+        "Qt51514QWindowIcon",
+        "WindowControl",
+        _Rect(100, 50, 1100, 750),
+        children=[
+            _QtCtrl(
+                "Weixin",
+                "",
+                "PaneControl",
+                _Rect(100, 50, 1100, 750),
+                children=[_QtCtrl("MMUIRenderSubWindowHW", "", "PaneControl", _Rect(100, 50, 1100, 750))],
+            )
+        ],
+    )
+
+    # Header crop strictly stays inside right-top header region (excludes sidebar & message body)
+    hdr = _compute_chat_header_rect((100, 50, 1100, 750))
+    assert hdr is not None
+    assert hdr[0] >= 100 + 280  # strictly right of left nav/sidebar
+    assert hdr[3] <= 50 + 100   # strictly top header bar
+
+    # Pure stdlib PNG encoder outputs valid PNG signature
+    png = _encode_bgra_to_png(bytes([200, 150, 100, 255] * 8), 4, 2)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # CJK OCR spacing normalization handles WinRT spaces & group member counts without allowing substrings
+    assert _normalize_ocr_line("机 器 人 测 试 ( 12 )") == "机器人测试(12)"
+    assert _match_header_ocr_lines(["机 器 人 测 试"], "机器人测试")[0] is True
+    assert _match_header_ocr_lines(["机器人测试（8）"], "机器人测试")[0] is True
+    assert _match_header_ocr_lines(["机器人测试2"], "机器人测试")[0] is False
+    assert _match_header_ocr_lines(["机器人测试群"], "机器人测试")[0] is False
+
+    # 1. Qt 4.2 window + OCR matches Chinese group name with count -> verified=True (method=header_ocr)
+    res_ok = _verify_title_with_uia_and_ocr(
+        qt_win,
+        "机器人测试",
+        capture_header_png=lambda _w, _r: png,
+        ocr_png=lambda _b: ["机 器 人 测 试 (5)"],
+    )
+    assert res_ok.verified is True
+    assert res_ok.method == "header_ocr"
+
+    # 2. Qt 4.2 window + wrong/similar group name -> WINDOW_TITLE_MISMATCH
+    res_wrong = _verify_title_with_uia_and_ocr(
+        qt_win,
+        "机器人测试",
+        capture_header_png=lambda _w, _r: png,
+        ocr_png=lambda _b: ["机器人测试2(5)"],
+    )
+    assert res_wrong.verified is False
+    assert res_wrong.error_code == "WINDOW_TITLE_MISMATCH"
+
+    # 3. Qt 4.2 window + OCR unavailable -> fail-closed WINDOW_TITLE_UNVERIFIABLE
+    res_unavail = _verify_title_with_uia_and_ocr(
+        qt_win,
+        "机器人测试",
+        capture_header_png=lambda _w, _r: png,
+        ocr_png=lambda _b: None,
+    )
+    assert res_unavail.verified is False
+    assert res_unavail.error_code == "WINDOW_TITLE_UNVERIFIABLE"
+
+    # 4. Server integrates TitleVerifyResult and NEVER pastes on failure, while diagnostic mode exposes strict=False
+    class _DetailBackend(FakeDesktopBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.verify_result = TitleVerifyResult(
+                verified=False,
+                method="header_ocr",
+                error_code="WINDOW_TITLE_UNVERIFIABLE",
+                detail="OCR unavailable",
+            )
+
+        def verify_active_chat_title_detail(self, expected_title: str) -> TitleVerifyResult:
+            return self.verify_result
+
+    db = _DetailBackend()
+    with TestClient(create_sender_app(db, require_expected_title=True)) as client:
+        assert client.get("/health").json()["strict_title_verification"] is True
+        r_fail = client.post(
+            "/send",
+            json={"target": "机器人测试", "text": "绝不粘贴", "expectedWindowTitle": "机器人测试"},
+        )
+        assert r_fail.status_code == 422
+        assert r_fail.json()["error_code"] == "WINDOW_TITLE_UNVERIFIABLE"
+        assert db.pasted_texts == []
+
+    # Diagnostic opt-in bypass only when require_expected_title=False
+    with TestClient(create_sender_app(db, require_expected_title=False)) as client_diag:
+        assert client_diag.get("/health").json()["strict_title_verification"] is False
+        r_diag = client_diag.post(
+            "/send",
+            json={"target": "机器人测试", "text": "仅诊断", "expectedWindowTitle": "机器人测试"},
+        )
+        assert r_diag.status_code == 200
+        assert db.pasted_texts == ["仅诊断"]

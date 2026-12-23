@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from windows_sender.backend import WindowsDesktopBackend
+from windows_sender.backend import TitleVerifyResult, WindowsDesktopBackend
+
+logger = logging.getLogger(__name__)
 
 
 class WindowsSendRequest(BaseModel):
@@ -42,6 +45,12 @@ def create_sender_app(
         if not x_sender_token or not hmac.compare_digest(x_sender_token, expected):
             raise HTTPException(status_code=401, detail="Invalid or missing X-Sender-Token")
 
+    if not require_expected_title:
+        logger.warning(
+            "windows_sender started with require_expected_title=False (WINDOWS_SENDER_ALLOW_UNVERIFIED); "
+            "use ONLY for explicit local diagnostics, NEVER for production"
+        )
+
     @app.get("/health")
     async def health() -> dict[str, Any]:
         state = await asyncio.to_thread(backend.check_desktop_state)
@@ -50,6 +59,7 @@ def create_sender_app(
             "desktop_locked": state.desktop_locked,
             "interactive": state.interactive,
             "wechat_running": state.wechat_running,
+            "strict_title_verification": require_expected_title,
             "detail": state.detail,
         }
 
@@ -96,12 +106,22 @@ def create_sender_app(
                             "detail": "Failed to focus WeChat window",
                         }
                     backend.search_and_open_chat(req.target)
-                    if expected and not backend.verify_active_chat_title(expected):
-                        return 422, {
-                            "executed": False,
-                            "error_code": "WINDOW_TITLE_MISMATCH",
-                            "detail": f"Active WeChat window title did not match {expected!r}",
-                        }
+                    if require_expected_title and expected:
+                        detail_fn = getattr(backend, "verify_active_chat_title_detail", None)
+                        if callable(detail_fn):
+                            vres: TitleVerifyResult = detail_fn(expected)
+                            if not vres.verified:
+                                return 422, {
+                                    "executed": False,
+                                    "error_code": vres.error_code or "WINDOW_TITLE_MISMATCH",
+                                    "detail": vres.detail or f"Active WeChat window title did not match {expected!r}",
+                                }
+                        elif not backend.verify_active_chat_title(expected):
+                            return 422, {
+                                "executed": False,
+                                "error_code": "WINDOW_TITLE_MISMATCH",
+                                "detail": f"Active WeChat window title did not match {expected!r}",
+                            }
                 except Exception as exc:
                     return 503, {
                         "executed": False,

@@ -337,6 +337,53 @@ platforms:
         self.assertEqual(len(calls), 1, f"Expected exactly 1 send attempt, got {calls}")
         await adapter.disconnect()
 
+    async def test_real_native_admission_accepts_weixin_bridge_message_event(self) -> None:
+        """Issue #3: Real Hermes gateway.session_envelope._native_metadata must accept WeixinBridgeAdapter events."""
+        from gateway.session_envelope import _native_metadata
+
+        os.environ["WEIXIN_BRIDGE_URL"] = "http://127.0.0.1:18795"
+        os.environ["WEIXIN_BRIDGE_TOKEN"] = "token-default"
+
+        home = _prepare_temp_home(
+            self._tmp_root,
+            "profile_admission_meta",
+            "plugins:\n  enabled:\n    - weixin-bridge\n",
+        )
+        self._enter_home(home)
+        discover_plugins(force=True)
+
+        pcfg = PlatformConfig(enabled=True, extra={"bridge_url": "http://127.0.0.1:18795", "bridge_token": "tok"})
+        adapter = platform_registry.create_adapter("weixin_bridge", pcfg)
+        adapter._sessions_cache = {
+            "5480@chatroom": {"session_id": "5480@chatroom", "chat_type": "group", "display_name": "机器人测试"}
+        }
+        adapter._group_bot_names = {"5480@chatroom": ["Tim"]}
+
+        captured_events = []
+
+        async def _capture(evt):
+            captured_events.append(evt)
+
+        adapter.handle_message = _capture
+        ok = await adapter.process_bridge_message(
+            {
+                "session_id": "5480@chatroom",
+                "chat_type": "group",
+                "sender_id": "wxid_sender",
+                "sender_name": "Alice",
+                "content": "@Tim\u2005你好",
+                "timestamp": 1766456100,
+                "platform_message_id": "4265125411913926726",
+                "is_self": False,
+            }
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(captured_events), 1)
+        event = captured_events[0]
+        self.assertEqual(event.metadata, {})
+        self.assertEqual(_native_metadata(event), {})
+        await adapter.disconnect()
+
 
 if __name__ == "__main__":
     unittest.main()

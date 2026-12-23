@@ -85,12 +85,16 @@ class BridgeGuard:
         if not self._allow_file_roots:
             raise GuardError(403, "FILE_SEND_DISABLED", "File sending is disabled (allow_file_roots is empty)")
         candidate = Path(raw_path).resolve()
-        if not candidate.is_file():
-            raise GuardError(400, "FILE_NOT_FOUND", f"File does not exist: {raw_path}")
+        in_allowed_root = False
         for root in self._allow_file_roots:
             try:
                 candidate.relative_to(root)
-                return candidate
+                in_allowed_root = True
+                break
             except ValueError:
                 continue
-        raise GuardError(403, "FORBIDDEN_FILE_PATH", f"File path {raw_path!r} is outside allow_file_roots")
+        if not in_allowed_root:
+            raise GuardError(403, "FORBIDDEN_FILE_PATH", f"File path {raw_path!r} is outside allow_file_roots")
+        if not candidate.is_file():
+            raise GuardError(400, "FILE_NOT_FOUND", f"File does not exist: {raw_path}")
+        return candidate

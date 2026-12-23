@@ -274,7 +274,7 @@ uv pip install --python .venv\Scripts\python.exe -e ".[windows-wxexport]"
 | `5035/health` 返回 `degraded`（`KEY_CAPTURE_FAILED` / `DATA_DIR_NOT_FOUND` / `ACCOUNT_SELECTION_ERROR` / `WAL_CORRUPT_OR_BUSY`） | 微信未登录、数据目录非默认位置、多账号未指定或数据库迁移/WAL 异常 | 确认微信 4.2.x 已登录运行（必要时以管理员权限运行终端），并在 `.env` 中显式设置 `WXEXPORT_WECHAT_ROOT` 与 `WXEXPORT_ACCOUNT` 后重启栈 |
 | `18790/v1/health` 返回 `online: false`，日志出现 `WinError 1225` | 读端（`wxexport_reader` `5035` 或 `chatlog` `5030`）未启动或端口不一致 | 先检查 `.\scripts\win_stack.ps1 status` 确认读端就绪，再执行 `.\scripts\win_stack.ps1 stop && .\scripts\win_stack.ps1 start` |
 | 发送返回 `409 DESKTOP_LOCKED` | 锁屏（`Win+L`）或 RDP 窗口最小化/断开导致无交互桌面 | 关闭自动锁屏，保持物理显示器、虚拟显示器或前台活跃交互会话 |
-| 发送返回 `422 WINDOW_TITLE_MISMATCH` | 切群后微信窗口内未找到 `expected_window_title` | 检查 `config/sessions.yaml` 的 `search_target` 与 `expected_window_title` 是否与群名一致，且无重名群 |
+| 发送返回 `422 WINDOW_TITLE_MISMATCH` / `422 WINDOW_TITLE_UNVERIFIABLE` | 切群后微信窗口标题栏与 `expected_window_title` 不一致，或微信 4.2 自绘界面无法通过窗口标题栏本地 OCR 校验 | 1) 确认 `config/sessions.yaml` 的 `search_target`/`expected_window_title` 与群名完全一致且无重名群；2) 保持微信窗口位于前台且未最小化/遮挡；3) 微信 4.2 默认调用 Windows 10/11 内置 WinRT OCR 校验右上角标题栏，若本机精简系统缺失中文 OCR 语言包，可额外安装 `pip install rapidocr-onnxruntime` 作为离线 OCR 引擎；**不要在生产环境长期开启 `WINDOWS_SENDER_ALLOW_UNVERIFIED`** |
 | UIA 无法聚焦微信或输入无反应 | 权限隔离（UIPI）：微信以管理员运行而 `windows_sender` 为普通权限 | 确保微信客户端与 `windows_sender` 以相同权限级别运行 |
 | 群里 `@` 机器人没有触发快速放行 | 读端未返回 `isSelf` 且 `.env` 的 `MY_WXID` 与群成员 ID 不一致 | 核对 `.env` 中 `MY_WXID` 与 `5035/api/v1/chatroom` 返回的群成员 wxid 一致，查看 Hermes 日志是否有 `resolved group nickname` |
 | 本机存在异常系统代理（如 `:1`） | 系统代理环境变量畸形 | 本地端均已内置 `trust_env=False` 与 WS `proxy=None`；如仍需强制关闭 TypeSafe 代理，可在 `.env` 增加 `TYPESAFE_TRUST_ENV=false` |

@@ -350,11 +350,138 @@ async def test_adapter_resolves_dynamic_group_nickname_and_ignores_broken_proxy(
     assert ok1 is True
     assert ok2 is True
     assert len(adapter.handled_events) == 2
-    assert adapter.handled_events[0].metadata["intent_route"] == "mention_fastpath"
-    assert adapter.handled_events[1].metadata["intent_route"] == "mention_fastpath"
+    # MessageEvent.metadata MUST remain empty ({}) to satisfy Hermes native admission closed metadata contract
+    assert adapter.handled_events[0].metadata == {}
+    assert adapter.handled_events[1].metadata == {}
+    assert adapter._last_intent_decision is not None
+    assert adapter._last_intent_decision.route == "mention_fastpath"
 
     await gate.aclose()
     await b_client.aclose()
+
+
+async def test_adapter_ws_reconnect_no_drop_no_duplicate_and_db_reset() -> None:
+    import asyncio
+
+    seen_after_seqs: list[int] = []
+    health_seq = {"max": 10}
+    attempt = {"n": 0}
+    done_evt = asyncio.Event()
+
+    class _ReconnectingClient:
+        async def health(self) -> dict[str, Any]:
+            return {"status": "ok", "online": True, "max_event_seq": health_seq["max"]}
+
+        async def get_account(self) -> dict[str, Any]:
+            return {"wxid": "wxid_bot", "display_name": "Tim", "aliases": []}
+
+        async def list_sessions(self, keyword: str = "", limit: int = 100) -> list[dict[str, Any]]:
+            return [{"session_id": "5480@chatroom", "chat_type": "group", "display_name": "机器人测试"}]
+
+        async def get_group_members(self, session_id: str) -> list[dict[str, Any]]:
+            return [{"userName": "wxid_bot", "groupNickname": "Tim", "isSelf": True}]
+
+        async def get_messages(self, session_id: str, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+            return []
+
+        async def iter_events(self, after_seq: int = -1, *, on_connected=None):
+            seen_after_seqs.append(after_seq)
+            attempt["n"] += 1
+            now = int(time.time())
+            if attempt["n"] == 1:
+                if on_connected:
+                    on_connected()
+                yield {
+                    "seq": 11,
+                    "event_type": "new_message",
+                    "payload": {
+                        "session_id": "5480@chatroom",
+                        "sender_id": "wxid_u1",
+                        "sender_name": "Alice",
+                        "content": "@Tim 第一条",
+                        "timestamp": now,
+                        "platform_message_id": "msg_11",
+                    },
+                }
+                health_seq["max"] = 12
+                raise ConnectionRefusedError("[WinError 1225] Bridge restarting")
+            if attempt["n"] == 2:
+                # Bridge restarted with seq 11 still present + new seq 12 generated during downtime
+                health_seq["max"] = 12
+                if on_connected:
+                    on_connected()
+                # Replay duplicate seq 11 and missed seq 12
+                yield {
+                    "seq": 11,
+                    "event_type": "new_message",
+                    "payload": {
+                        "session_id": "5480@chatroom",
+                        "sender_id": "wxid_u1",
+                        "sender_name": "Alice",
+                        "content": "@Tim 第一条",
+                        "timestamp": now,
+                        "platform_message_id": "msg_11",
+                    },
+                }
+                yield {
+                    "seq": 12,
+                    "event_type": "new_message",
+                    "payload": {
+                        "session_id": "5480@chatroom",
+                        "sender_id": "wxid_u1",
+                        "sender_name": "Alice",
+                        "content": "@Tim 重连后消息",
+                        "timestamp": now + 1,
+                        "platform_message_id": "msg_12",
+                    },
+                }
+                # Next simulate Bridge DB reset (max_event_seq drops to 1)
+                health_seq["max"] = 1
+                raise ConnectionResetError("DB reset")
+            if on_connected:
+                on_connected()
+            yield {
+                "seq": 1,
+                "event_type": "new_message",
+                "payload": {
+                    "session_id": "5480@chatroom",
+                    "sender_id": "wxid_u1",
+                    "sender_name": "Alice",
+                    "content": "@Tim 重连后消息",
+                    "timestamp": now + 1,
+                    "platform_message_id": "msg_12",  # Duplicate msg_id after DB reset must still be dropped
+                },
+            }
+            yield {
+                "seq": 2,
+                "event_type": "new_message",
+                "payload": {
+                    "session_id": "5480@chatroom",
+                    "sender_id": "wxid_u1",
+                    "sender_name": "Alice",
+                    "content": "@Tim 重置后新消息",
+                    "timestamp": now + 2,
+                    "platform_message_id": "msg_13",
+                },
+            }
+            done_evt.set()
+            await asyncio.sleep(5)
+
+        async def aclose(self) -> None:
+            return None
+
+    gate = GroupIntentGate(typesafe_client=TypeSafeIntentClient(api_key="k", transport=httpx.MockTransport(lambda _r: httpx.Response(503))))
+    adapter = WeixinBridgeAdapter(PlatformConfig(), bridge_client=_ReconnectingClient(), intent_gate=gate)
+    adapter._reconnect_base_delay_s = 0.01
+    adapter._reconnect_max_delay_s = 0.02
+
+    assert await adapter.connect() is True
+    await asyncio.wait_for(done_evt.wait(), timeout=2.0)
+    await adapter.disconnect()
+
+    assert seen_after_seqs == [10, 11, 0]
+    assert [e.message_id for e in adapter.handled_events] == ["msg_11", "msg_12", "msg_13"]
+    assert all(e.metadata == {} for e in adapter.handled_events)
 
 
 async def test_adapter_filters_system_recall_records_own_reply_and_distinct_send_keys() -> None:

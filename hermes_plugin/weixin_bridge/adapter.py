@@ -8,6 +8,7 @@ import logging
 import re
 import time
 import uuid
+from collections import deque
 from typing import Any, Mapping, Optional
 
 try:
@@ -122,6 +123,11 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         self._bot_names: list[str] = ["Hermes助手"]
         self._account_wxid: str = ""
         self._group_bot_names: dict[str, list[str]] = {}
+        self._seen_msg_keys_set: set[str] = set()
+        self._seen_msg_keys_order: deque[str] = deque()
+        self._last_intent_decision: Optional[Any] = None
+        self._reconnect_base_delay_s = 1.0
+        self._reconnect_max_delay_s = 5.0
 
     async def _refresh_metadata(self) -> None:
         account = await self.client.get_account()
@@ -216,26 +222,88 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         await self.client.aclose()
         self._mark_disconnected()
 
+    def _remember_msg_key(self, session_id: str, platform_message_id: str) -> bool:
+        """Return True if this (session_id, platform_message_id) has not been processed recently."""
+        if not platform_message_id:
+            return True
+        key = f"{session_id}|{platform_message_id}"
+        if key in self._seen_msg_keys_set:
+            return False
+        self._seen_msg_keys_set.add(key)
+        self._seen_msg_keys_order.append(key)
+        while len(self._seen_msg_keys_order) > 512:
+            evicted = self._seen_msg_keys_order.popleft()
+            self._seen_msg_keys_set.discard(evicted)
+        return True
+
+    async def _reconcile_seq_before_reconnect(self) -> None:
+        """Adjust ``_last_seq`` if Bridge Core DB was reset while Hermes stayed running."""
+        try:
+            health = await self.client.health()
+        except Exception:
+            return
+        max_seq = health.get("max_event_seq") if isinstance(health, Mapping) else None
+        if not isinstance(max_seq, int) or max_seq < 0:
+            return
+        if self._last_seq < 0:
+            self._last_seq = max_seq
+        elif max_seq < self._last_seq:
+            logger.info(
+                "Bridge Core event sequence reset detected (local=%d > remote=%d); resuming from 0",
+                self._last_seq,
+                max_seq,
+            )
+            self._last_seq = 0
+
     async def _event_loop(self) -> None:
+        backoff_s = self._reconnect_base_delay_s
+        is_retry = False
         while not self._stopped:
             try:
-                async for event in self.client.iter_events(after_seq=self._last_seq):
+                if is_retry:
+                    await self._reconcile_seq_before_reconnect()
+
+                def _on_ws_connected() -> None:
+                    nonlocal backoff_s
+                    backoff_s = self._reconnect_base_delay_s
+                    if not self._stopped:
+                        self._mark_connected()
+
+                try:
+                    stream = self.client.iter_events(after_seq=self._last_seq, on_connected=_on_ws_connected)
+                except TypeError:
+                    # Backwards compatibility for custom test doubles without on_connected kwarg
+                    stream = self.client.iter_events(after_seq=self._last_seq)
+                    _on_ws_connected()
+
+                async for event in stream:
                     if self._stopped:
                         break
                     seq = event.get("seq")
-                    if isinstance(seq, int) and seq > self._last_seq:
+                    if isinstance(seq, int):
+                        if self._last_seq >= 0 and seq <= self._last_seq:
+                            continue
                         self._last_seq = seq
                     if event.get("event_type") == "new_message":
                         payload = event.get("payload") or {}
-                        await self.process_bridge_message(payload)
+                        try:
+                            await self.process_bridge_message(payload)
+                        except Exception as proc_exc:
+                            logger.warning("Failed to process inbound Bridge message (seq=%s): %s", seq, proc_exc)
+                # Stream closed cleanly by server (e.g. Bridge restart); reconnect with backoff.
+                is_retry = True
+                if not self._stopped:
+                    self._mark_disconnected()
+                    await asyncio.sleep(backoff_s)
+                    backoff_s = min(self._reconnect_max_delay_s, backoff_s * 2.0)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
+                is_retry = True
                 self._mark_disconnected()
-                logger.warning("Bridge Core WS stream interrupted (%s); retrying in 2s", exc)
-                await asyncio.sleep(2.0)
-                if not self._stopped:
-                    self._mark_connected()
+                logger.warning("Bridge Core WS stream interrupted (%s); retrying in %.1fs", exc, backoff_s)
+                await asyncio.sleep(backoff_s)
+                backoff_s = min(self._reconnect_max_delay_s, backoff_s * 2.0)
 
     async def process_bridge_message(self, payload: dict[str, Any]) -> bool:
         """Process one NormalizedMessage dict; return True if forwarded to Hermes."""
@@ -248,6 +316,10 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
 
         session_id = str(payload.get("session_id") or "").strip()
         if not session_id:
+            return False
+        msg_id = str(payload.get("platform_message_id") or "").strip()
+        if not self._remember_msg_key(session_id, msg_id):
+            logger.debug("Skipping duplicate Bridge message %s in %s", msg_id, session_id)
             return False
         if session_id not in self._sessions_cache:
             now_mono = time.monotonic()
@@ -299,11 +371,12 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
             noul_threshold=session_meta.get("intent_threshold"),
             confidence_min=session_meta.get("intent_confidence_min"),
         )
+        self._last_intent_decision = decision
         if not decision.allow:
             logger.info("IntentGate dropped msg in %s (%s): %s", session_id, decision.route, decision.reason)
             return False
 
-        msg_id = str(payload.get("platform_message_id") or "")
+        logger.info("IntentGate allowed msg in %s (%s): %s", session_id, decision.route, decision.reason)
         source = self.build_source(
             chat_id=session_id,
             chat_name=group_name,
@@ -312,6 +385,7 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
             user_name=sender_name,
             message_id=msg_id or None,
         )
+        # Keep MessageEvent.metadata empty ({}) to comply with Hermes native admission's closed metadata contract.
         event = MessageEvent(
             text=text,
             message_type=MessageType.TEXT,
@@ -322,7 +396,6 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
             reply_to_message_id=payload.get("reply_to_id"),
             channel_context=decision.channel_context,
             reply_expected=True,
-            metadata={"intent_route": decision.route, "intent_reason": decision.reason},
         )
         await self.handle_message(event)
         return True
