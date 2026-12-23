@@ -153,11 +153,13 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
                     logger.warning("Weixin Bridge: could not resolve this account's group nickname for %s (%s)", sid, exc)
                 try:
                     recent = await self.client.get_messages(sid, limit=10)
+                    bot_label = (self._group_bot_names.get(sid) or self._bot_names or ["Hermes助手"])[0]
                     entries = [
                         ContextEntry(
-                            sender=str(m.get("sender_name") or m.get("sender_id") or "成员"),
+                            sender=bot_label if bool(m.get("is_self")) else str(m.get("sender_name") or m.get("sender_id") or "成员"),
                             text=str(m.get("content") or ""),
                             timestamp=int(m.get("timestamp") or 0),
+                            is_assistant=bool(m.get("is_self")),
                         )
                         for m in recent
                     ]
@@ -308,6 +310,18 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
     async def process_bridge_message(self, payload: dict[str, Any]) -> bool:
         """Process one NormalizedMessage dict; return True if forwarded to Hermes."""
         if payload.get("is_self"):
+            sid = str(payload.get("session_id") or "").strip()
+            text = str(payload.get("content") or "").strip()
+            kind = str(payload.get("kind") or "text").strip().lower()
+            if sid and text and kind not in {"system", "recall"}:
+                bot_label = (self._group_bot_names.get(sid) or self._bot_names or ["Hermes助手"])[0]
+                self.intent_gate.record_message(
+                    sid,
+                    bot_label,
+                    text,
+                    int(payload.get("timestamp") or time.time()),
+                    is_assistant=True,
+                )
             return False
 
         kind = str(payload.get("kind") or "text").strip().lower()
@@ -442,7 +456,7 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         state = rec.get("state")
         if state == "confirmed":
             bot_label = (self._group_bot_names.get(chat_id) or self._bot_names or ["Hermes助手"])[0]
-            self.intent_gate.record_message(chat_id, bot_label, content, int(time.time()))
+            self.intent_gate.record_message(chat_id, bot_label, content, int(time.time()), is_assistant=True)
             return SendResult(
                 success=True,
                 message_id=rec.get("platform_message_id") or rec.get("delivery_id"),

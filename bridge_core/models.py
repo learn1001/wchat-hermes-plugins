@@ -55,7 +55,7 @@ class SessionBinding(BaseModel):
     allow_read: bool = True
     allow_send: bool = False
     intent_gate_enabled: bool = True
-    intent_threshold: float = 0.80
+    intent_threshold: float = 0.65
     intent_confidence_min: float = 0.80
     group_aliases: list[str] = Field(default_factory=list)
 

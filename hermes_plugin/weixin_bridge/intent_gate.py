@@ -38,6 +38,99 @@ class ContextEntry:
     sender: str
     text: str
     timestamp: int
+    is_assistant: bool = False
+
+
+def _validate_proxy_url(raw_url: str) -> Optional[str]:
+    """Validate and normalize a proxy URL; return None for malformed/empty-host entries like ':1'."""
+    val = (raw_url or "").strip()
+    if not val:
+        return None
+    if "://" not in val:
+        val = f"http://{val}"
+    try:
+        parsed = httpx.URL(val)
+    except Exception:
+        return None
+    if not parsed.host or parsed.scheme not in {"http", "https", "socks5", "socks5h"}:
+        return None
+    if parsed.scheme.startswith("socks"):
+        try:
+            __import__("socksio")
+        except ImportError:
+            return None
+    return str(parsed)
+
+
+def _host_matches_no_proxy(host: str, no_proxy_raw: str) -> bool:
+    if not host or not no_proxy_raw:
+        return False
+    h = host.strip().lower()
+    for token in no_proxy_raw.split(","):
+        item = token.strip().lower()
+        if not item:
+            continue
+        if item == "*":
+            return True
+        if item.startswith("."):
+            if h.endswith(item) or h == item[1:]:
+                return True
+        elif h == item or h.endswith(f".{item}"):
+            return True
+    return False
+
+
+def _os_system_proxies() -> dict[str, str]:
+    """Read OS-level proxy settings directly (Windows registry / macOS sysconf), bypassing polluted env vars."""
+    for fn_name in ("getproxies_registry", "getproxies_macosx_sysconf"):
+        fn = getattr(urllib.request, fn_name, None)
+        if callable(fn):
+            try:
+                data = fn()
+                if isinstance(data, dict):
+                    return {str(k).lower(): str(v) for k, v in data.items() if v}
+            except Exception:
+                continue
+    return {}
+
+
+def resolve_system_proxy(endpoint: str) -> tuple[Optional[str], list[str]]:
+    """Resolve a valid proxy for ``endpoint`` from env or OS system proxy, skipping broken entries like ':1'."""
+    try:
+        target = httpx.URL(endpoint)
+        target_scheme = (target.scheme or "https").lower()
+        target_host = (target.host or "").lower()
+    except Exception:
+        target_scheme, target_host = "https", ""
+
+    env_proxies: dict[str, str] = {}
+    try:
+        env_proxies = {
+            str(k).lower(): str(v)
+            for k, v in urllib.request.getproxies_environment().items()
+            if v
+        }
+    except Exception:
+        env_proxies = {}
+
+    sys_proxies = _os_system_proxies()
+    scheme_order = (target_scheme, "all", "https", "http")
+    skipped_invalid: list[str] = []
+
+    for source_name, table in (("system", sys_proxies), ("env", env_proxies)):
+        if not table:
+            continue
+        if _host_matches_no_proxy(target_host, table.get("no", "")):
+            return None, skipped_invalid
+        for scheme in scheme_order:
+            raw = table.get(scheme)
+            if not raw:
+                continue
+            valid = _validate_proxy_url(raw)
+            if valid:
+                return valid, skipped_invalid
+            skipped_invalid.append(f"{source_name}:{scheme}={raw!r}")
+    return None, skipped_invalid
 
 
 def detect_mention(
@@ -78,7 +171,7 @@ class TypeSafeIntentClient:
         api_key: Optional[str] = None,
         endpoint: Optional[str] = None,
         model: str = _TYPESAFE_DEFAULT_MODEL,
-        timeout_seconds: float = 2.5,
+        timeout_seconds: float = 6.0,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         trust_env: Optional[bool] = None,
     ) -> None:
@@ -89,7 +182,7 @@ class TypeSafeIntentClient:
             endpoint if endpoint is not None else str(scoped_secret("TYPESAFE_API_URL", _TYPESAFE_DEFAULT_URL) or _TYPESAFE_DEFAULT_URL)
         ).strip()
         self.model = model
-        self.timeout = httpx.Timeout(timeout_seconds, connect=min(1.0, timeout_seconds))
+        self.timeout = httpx.Timeout(timeout_seconds, connect=min(3.0, timeout_seconds))
         resolved_trust_env = trust_env
         if resolved_trust_env is None:
             raw_te = str(scoped_secret("TYPESAFE_TRUST_ENV", "") or "").strip().lower()
@@ -97,29 +190,34 @@ class TypeSafeIntentClient:
                 resolved_trust_env = True
             elif raw_te in {"false", "0", "no"}:
                 resolved_trust_env = False
-        if resolved_trust_env is not None:
-            self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport, trust_env=resolved_trust_env)
-        else:
-            proxy_broken_reason: Optional[str] = None
-            try:
-                for scheme, purl in urllib.request.getproxies().items():
-                    if scheme in {"http", "https", "all", "socks", "socks5"} and purl:
-                        parsed_url = httpx.URL(purl)
-                        if not parsed_url.host:
-                            proxy_broken_reason = f"empty proxy host for {scheme}: {purl!r}"
-                            break
-            except Exception as exc:
-                proxy_broken_reason = f"{type(exc).__name__}: {exc}"
 
-            if proxy_broken_reason is not None:
-                logger.warning("TypeSafe client detected invalid proxy (%s); falling back to trust_env=False", proxy_broken_reason)
+        self.proxy_url: Optional[str] = None
+        if resolved_trust_env is False:
+            self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport, trust_env=False)
+        else:
+            proxy_url, skipped = resolve_system_proxy(self.endpoint)
+            self.proxy_url = proxy_url
+            if skipped:
+                logger.warning(
+                    "TypeSafe client skipped invalid proxy entries (%s); selected proxy=%s",
+                    ", ".join(skipped),
+                    proxy_url or "direct",
+                )
+            elif proxy_url:
+                logger.info("TypeSafe client using system proxy: %s", proxy_url)
+            client_kwargs: dict[str, Any] = {
+                "timeout": self.timeout,
+                "transport": transport,
+                "trust_env": False,
+            }
+            if transport is None and proxy_url:
+                client_kwargs["proxy"] = proxy_url
+            try:
+                self._client = httpx.AsyncClient(**client_kwargs)
+            except (ValueError, httpx.InvalidURL, RuntimeError, ImportError) as exc:
+                logger.warning("TypeSafe client failed to configure proxy %r (%s); falling back to direct", proxy_url, exc)
+                self.proxy_url = None
                 self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport, trust_env=False)
-            else:
-                try:
-                    self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport, trust_env=True)
-                except (ValueError, httpx.InvalidURL, RuntimeError, ImportError) as exc:
-                    logger.warning("TypeSafe client failed to load proxy env (%s); falling back to trust_env=False", exc)
-                    self._client = httpx.AsyncClient(timeout=self.timeout, transport=transport, trust_env=False)
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -200,7 +298,7 @@ class GroupIntentGate:
         context_window_size: int = 10,
         context_ttl_seconds: int = 600,
         non_mention_cooldown_seconds: float = 15.0,
-        default_noul_threshold: float = 0.80,
+        default_noul_threshold: float = 0.65,
         default_confidence_min: float = 0.80,
     ) -> None:
         self.client = typesafe_client or TypeSafeIntentClient()
@@ -237,9 +335,19 @@ class GroupIntentGate:
             lines.append(f"- {item.sender}: {item.text}")
         return "\n".join(lines)
 
-    def record_message(self, session_id: str, sender: str, text: str, timestamp: int) -> None:
+    def record_message(
+        self,
+        session_id: str,
+        sender: str,
+        text: str,
+        timestamp: int,
+        *,
+        is_assistant: bool = False,
+    ) -> None:
         buf = self._buffers.setdefault(session_id, deque(maxlen=self.context_window_size))
-        buf.append(ContextEntry(sender=sender, text=text, timestamp=timestamp))
+        if buf and is_assistant and buf[-1].is_assistant and buf[-1].text == text and abs(timestamp - buf[-1].timestamp) <= 30:
+            return
+        buf.append(ContextEntry(sender=sender, text=text, timestamp=timestamp, is_assistant=is_assistant))
 
     async def evaluate(
         self,
@@ -258,14 +366,24 @@ class GroupIntentGate:
         confidence_min: Optional[float] = None,
     ) -> IntentDecision:
         """Evaluate whether an inbound message should trigger Hermes, then append to context."""
+        prior_recent = self._recent_context(session_id, timestamp)
         prior_context_str = self._format_channel_context(session_id, group_name, timestamp)
         recent_for_api = [
-            {"sender": e.sender, "text": e.text}
-            for e in self._recent_context(session_id, timestamp)
+            {
+                "role": "assistant" if e.is_assistant else "user",
+                "sender": e.sender,
+                "text": e.text,
+            }
+            for e in prior_recent
         ]
+        immediately_after_bot = bool(
+            prior_recent
+            and prior_recent[-1].is_assistant
+            and (timestamp <= 0 or (timestamp - prior_recent[-1].timestamp) <= 120)
+        )
 
         # Record unconditionally so future turns see complete group context.
-        self.record_message(session_id, sender_name, text, timestamp)
+        self.record_message(session_id, sender_name, text, timestamp, is_assistant=False)
 
         if chat_type != "group":
             return IntentDecision(allow=True, route="dm", reason="direct_message")
@@ -288,7 +406,8 @@ class GroupIntentGate:
             )
 
         stripped = (text or "").strip()
-        if len(stripped) < 3 or _NON_SUBSTANTIVE_RE.match(stripped):
+        min_len = 2 if immediately_after_bot else 3
+        if len(stripped) < min_len or _NON_SUBSTANTIVE_RE.match(stripped):
             return IntentDecision(allow=False, route="skipped_precheck", reason="non_substantive_message")
 
         if mentions_others:
@@ -317,6 +436,22 @@ class GroupIntentGate:
             choice = intent_ans.get("choice")
             confidence = float(intent_ans.get("confidence", 0.0))
             noul = float(reply_ans.get("noul", 0.0))
+        except httpx.HTTPStatusError as exc:
+            latency_ms = (time.monotonic() - t0) * 1000.0
+            status = exc.response.status_code if exc.response is not None else 0
+            if status == 451:
+                logger.warning(
+                    "TypeSafe intent check blocked by HTTP 451 (region/legal restriction; active proxy=%s) — verify OS system proxy is active and routes api.typesafe.ai",
+                    getattr(self.client, "proxy_url", None) or "direct",
+                )
+            else:
+                logger.warning("TypeSafe intent check HTTP %s failed (fail-closed): %s", status, exc)
+            return IntentDecision(
+                allow=False,
+                route="error_fail_closed",
+                reason=f"typesafe_http_{status}" if status else "typesafe_http_error",
+                latency_ms=latency_ms,
+            )
         except Exception as exc:
             latency_ms = (time.monotonic() - t0) * 1000.0
             logger.warning("TypeSafe intent check failed (fail-closed): %s", exc)
