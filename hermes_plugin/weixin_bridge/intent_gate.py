@@ -231,6 +231,8 @@ class TypeSafeIntentClient:
         sender: str,
         text: str,
         explicitly_mentions_others: bool,
+        immediately_after_assistant_reply: bool = False,
+        same_sender_as_last_user_addressed_to_assistant: bool = False,
     ) -> dict[str, Any]:
         if not self.api_key:
             raise RuntimeError("TYPESAFE_API_KEY is not configured")
@@ -240,7 +242,10 @@ class TypeSafeIntentClient:
             "state": {
                 "assistant": {
                     "names": bot_names,
-                    "role": "群内技术与事务AI助手，没有被@时保持极度克制，仅在明确求助AI时才介入。",
+                    "role": (
+                        "群内AI助手。没有被@时保持克制：不要打断群友互聊，但若说话者正在与AI助手连续对话"
+                        "（紧接AI上一轮回复追问或换个问题继续让AI帮忙）或明确向AI求助，则应当回复。"
+                    ),
                 },
                 "group": {
                     "name": group_name,
@@ -250,28 +255,32 @@ class TypeSafeIntentClient:
                     "sender": sender,
                     "text": text,
                     "explicitly_mentions_others": explicitly_mentions_others,
+                    "immediately_after_assistant_reply": immediately_after_assistant_reply,
+                    "same_sender_as_last_user_addressed_to_assistant": same_sender_as_last_user_addressed_to_assistant,
                 },
             },
             "questions": {
                 "intent_action": {
                     "type": "choice",
                     "instructions": (
-                        "判断当前群消息的真实对话对象与意图。没有@机器人时必须极度克制："
-                        "只有当说话者明确在向AI助手提问、求助或紧接AI上一轮回复继续追问时才选 reply_required；"
-                        "群友互相交流、泛泛询问群友或指向不明均不得选 reply_required。"
+                        "判断当前群消息的真实对话对象与意图。没有@机器人时需保持克制，绝不打断群友之间的交流："
+                        "只有当说话者明确在向AI助手提问、点名求助、下达任务，或紧接AI上一轮回复继续对话/追问/换个问题继续让AI帮忙"
+                        "（如AI刚回复不能做A，用户紧接着说'那告诉我B'、'那帮我查一下C'）时，才选 reply_required；"
+                        "群友互相交流、面向大家的泛泛提问、感叹或闲聊，即使紧接在AI回复之后，也不得选 reply_required。"
                     ),
                     "criteria": {
-                        "reply_required": "明确向AI助手提问、点名AI助手名字求助、下达指令，或紧接AI上一轮回复继续追问",
-                        "human_to_human": "群内人类成员之间的正常对话、讨论或泛泛询问群友",
-                        "chitchat_or_ambiguous": "闲聊、感叹、表情、不明确指代谁的随口一问",
+                        "reply_required": "明确向AI助手提问、点名AI求助/下达指令，或紧接AI上一轮回复继续对话、追问、或顺势换一个请求继续让AI回答/帮忙",
+                        "human_to_human": "群内人类成员之间的正常对话、讨论，或面向群友的泛泛提问",
+                        "chitchat_or_ambiguous": "闲聊、感叹、表情、礼貌回应或没有明确指向AI的随口一问",
                         "ignore": "系统提示、刷屏、无意义字符或纯转发",
                     },
                 },
                 "should_reply": {
                     "type": "noul",
                     "instructions": (
-                        f"说话者是否明确在向AI助手（{'/'.join(bot_names)}）提问、点名求助或紧接AI上一轮回复追问？"
-                        "如果是群友间对话或泛泛提问则答否。"
+                        f"说话者是否明确在向AI助手（{'/'.join(bot_names)}）提问、点名求助，"
+                        "或紧接AI上一轮回复继续对话/追问/顺势换一个请求继续让AI回答？"
+                        "如果是群友间对话、泛泛问大家或纯闲聊感叹则答否。"
                     ),
                 },
             },
@@ -381,6 +390,12 @@ class GroupIntentGate:
             and prior_recent[-1].is_assistant
             and (timestamp <= 0 or (timestamp - prior_recent[-1].timestamp) <= 120)
         )
+        same_sender_after_bot = False
+        if immediately_after_bot and sender_name:
+            for prev in reversed(prior_recent[:-1]):
+                if not prev.is_assistant:
+                    same_sender_after_bot = prev.sender == sender_name
+                    break
 
         # Record unconditionally so future turns see complete group context.
         self.record_message(session_id, sender_name, text, timestamp, is_assistant=False)
@@ -427,6 +442,8 @@ class GroupIntentGate:
                 sender=sender_name,
                 text=text,
                 explicitly_mentions_others=mentions_others,
+                immediately_after_assistant_reply=immediately_after_bot,
+                same_sender_as_last_user_addressed_to_assistant=same_sender_after_bot,
             )
             latency_ms = (time.monotonic() - t0) * 1000.0
             answers = raw.get("answers") or {}

@@ -328,7 +328,7 @@ class BridgeStore:
         content_hash: str,
         *,
         msg_timestamp: Optional[int] = None,
-        max_skew_seconds: int = 30,
+        max_skew_seconds: int = 120,
     ) -> Optional[DeliveryRecord]:
         """Find the oldest SENDING or AWAITING_ACK delivery matching a self-message echo within time window."""
         with self._lock:

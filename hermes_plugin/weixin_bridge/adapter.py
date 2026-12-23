@@ -414,6 +414,23 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         await self.handle_message(event)
         return True
 
+    def _record_assistant_reply(self, chat_id: str, content: str) -> None:
+        text = (content or "").strip()
+        if not chat_id or not text:
+            return
+        bot_label = (self._group_bot_names.get(chat_id) or self._bot_names or ["Hermes助手"])[0]
+        self.intent_gate.record_message(chat_id, bot_label, text, int(time.time()), is_assistant=True)
+
+    async def _record_delivery_obligation(self, *args: Any, **kwargs: Any) -> Optional[str]:
+        """Opt out of Hermes's at-least-once delivery ledger to enforce strict at-most-once UI sends.
+
+        WeixinBridge delivers via desktop UI automation (Bridge Core already owns SQLite delivery
+        tracking, idempotency keys, and serial locking). Hermes's durable delivery ledger retries
+        non-confirmed sends after 30s/120s or on restart with a 'Recovered reply' banner, which
+        causes duplicate WeChat messages whenever self-echo ACK lags behind UI paste+Enter.
+        """
+        return None
+
     def _send_retry_is_final(self, result: SendResult) -> bool:
         """Prevent BasePlatformAdapter._send_with_retry from retrying or plain-falling-back UNKNOWN/non-retryable failures."""
         return (not result.success) and (not result.retryable)
@@ -446,24 +463,54 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         nonce = turn_hint or uuid.uuid4().hex[:12]
         idem_key = f"hb_{nonce}_{digest}"
 
-        rec = await self.client.send_text(
-            chat_id,
-            content,
-            idempotency_key=idem_key,
-            reply_to_id=reply_to,
-            wait_ack=True,
-        )
+        try:
+            rec = await self.client.send_text(
+                chat_id,
+                content,
+                idempotency_key=idem_key,
+                reply_to_id=reply_to,
+                wait_ack=True,
+            )
+        except Exception as exc:
+            # Only pre-connect errors are safe to retry; post-connect timeouts/read errors may
+            # occur AFTER Bridge Core already pasted+sent the message via desktop UI automation.
+            is_connect_err = False
+            if _DEPS_AVAILABLE:
+                is_connect_err = isinstance(exc, (_httpx_probe.ConnectError, _httpx_probe.ConnectTimeout))
+            if is_connect_err:
+                return SendResult(
+                    success=False,
+                    error=str(exc) or "bridge_connect_failed",
+                    retryable=True,
+                    error_kind="transient",
+                )
+            logger.warning(
+                "Weixin Bridge send_text raised post-connect error for %s (%s); treating as UNKNOWN (no retry)",
+                chat_id,
+                exc,
+            )
+            return SendResult(
+                success=False,
+                error=str(exc) or "delivery_unknown_transport_error",
+                retryable=False,
+                error_kind="unknown",
+            )
+
         state = rec.get("state")
+        err_code = str(rec.get("error_code") or "")
         if state == "confirmed":
-            bot_label = (self._group_bot_names.get(chat_id) or self._bot_names or ["Hermes助手"])[0]
-            self.intent_gate.record_message(chat_id, bot_label, content, int(time.time()), is_assistant=True)
+            self._record_assistant_reply(chat_id, content)
             return SendResult(
                 success=True,
                 message_id=rec.get("platform_message_id") or rec.get("delivery_id"),
                 raw_response=rec,
             )
-        if state == "unknown":
-            # Critical safety rule: UNKNOWN means UI action may have succeeded; NEVER auto-retry.
+        if state in {"unknown", "awaiting_ack"}:
+            # Critical safety rule: UNKNOWN / AWAITING_ACK means UI action already executed or may have
+            # succeeded; NEVER auto-retry. When UI send executed (AWAITING_ACK or ACK_TIMEOUT), still
+            # record the assistant's reply into intent_gate so immediate contextual follow-ups work.
+            if state == "awaiting_ack" or err_code == "ACK_TIMEOUT":
+                self._record_assistant_reply(chat_id, content)
             return SendResult(
                 success=False,
                 error=rec.get("error_message") or "delivery_unknown_not_retried",
@@ -471,7 +518,6 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
                 retryable=False,
                 error_kind="unknown",
             )
-        err_code = str(rec.get("error_code") or "")
         retryable = err_code in {"WECHATBRIDGE_UNREACHABLE", "WINDOWS_SENDER_UNREACHABLE"}
         return SendResult(
             success=False,

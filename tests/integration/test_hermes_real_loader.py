@@ -384,6 +384,76 @@ platforms:
         self.assertEqual(_native_metadata(event), {})
         await adapter.disconnect()
 
+    async def test_real_send_final_ledgered_never_enqueues_recovered_reply_on_unknown(self) -> None:
+        """Real Hermes send_final_ledgered must NOT record a delivery_ledger row or schedule 'Recovered reply' replay."""
+        from gateway.platforms.event import MessageEvent, MessageType
+        from gateway.session import SessionSource
+
+        os.environ["WEIXIN_BRIDGE_URL"] = "http://127.0.0.1:18795"
+        os.environ["WEIXIN_BRIDGE_TOKEN"] = "token-default"
+
+        home = _prepare_temp_home(
+            self._tmp_root,
+            "profile_no_recovered_reply",
+            "plugins:\n  enabled:\n    - weixin-bridge\n",
+        )
+        self._enter_home(home)
+        discover_plugins(force=True)
+
+        pcfg = PlatformConfig(enabled=True, extra={"bridge_url": "http://127.0.0.1:18795", "bridge_token": "tok"})
+        adapter = platform_registry.create_adapter("weixin_bridge", pcfg)
+
+        calls: list[str] = []
+
+        class _AckTimeoutClient:
+            async def send_text(self, session_id: str, text: str, **_kw):
+                calls.append(text)
+                return {
+                    "delivery_id": "dlv_timeout",
+                    "state": "unknown",
+                    "error_code": "ACK_TIMEOUT",
+                    "error_message": "Did not observe self-message echo within ACK timeout; retry suppressed",
+                }
+
+            async def aclose(self) -> None:
+                return None
+
+        adapter.client = _AckTimeoutClient()
+        source = SessionSource(
+            platform=Platform("weixin_bridge"),
+            chat_id="5480@chatroom",
+            chat_name="机器人测试",
+            chat_type="group",
+            user_id="wxid_u1",
+            user_name="Alice",
+        )
+        event = MessageEvent(
+            text="@Tim 给我出个美女图",
+            message_type=MessageType.TEXT,
+            user_id="wxid_u1",
+            user_name="Alice",
+            source=source,
+            message_id="msg_1",
+        )
+
+        with patch("gateway.delivery_ledger.record_obligation") as mock_record, patch(
+            "gateway.delivery_ledger.mark_failed"
+        ) as mock_mark_failed:
+            result, _delivery_adapter = await adapter.send_final_ledgered(
+                event,
+                "weixin_bridge:5480@chatroom",
+                "我不能生成图片，但可以帮你写一段美女主题的绘图提示词。",
+                {},
+                reply_to=None,
+            )
+
+        self.assertFalse(result.success)
+        self.assertFalse(result.retryable)
+        self.assertEqual(len(calls), 1)
+        mock_record.assert_not_called()
+        mock_mark_failed.assert_not_called()
+        await adapter.disconnect()
+
 
 if __name__ == "__main__":
     unittest.main()

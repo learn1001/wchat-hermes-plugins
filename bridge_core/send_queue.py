@@ -56,7 +56,13 @@ class SerialSendQueue:
             self._send_lock = asyncio.Lock()
         return self._send_lock
 
-    async def submit_text(self, req: SendTextRequest, *, wait_ack: bool = True, wait_timeout: float = 20.0) -> DeliveryRecord:
+    async def submit_text(
+        self,
+        req: SendTextRequest,
+        *,
+        wait_ack: bool = True,
+        wait_timeout: Optional[float] = None,
+    ) -> DeliveryRecord:
         existing = self._store.get_delivery_by_idempotency_key(req.idempotency_key)
         if existing:
             if existing.state != DeliveryState.FAILED:
@@ -120,8 +126,13 @@ class SerialSendQueue:
             self._ack_waiters.pop(delivery_id, None)
             return latest
 
+        effective_wait_timeout = (
+            max(self._ack_timeout_seconds + 5.0, 20.0)
+            if wait_timeout is None
+            else max(0.1, wait_timeout)
+        )
         try:
-            return await asyncio.wait_for(asyncio.shield(ack_future), timeout=wait_timeout)
+            return await asyncio.wait_for(asyncio.shield(ack_future), timeout=effective_wait_timeout)
         except asyncio.TimeoutError:
             return self._store.get_delivery(delivery_id) or latest
 

@@ -89,7 +89,7 @@ class WindowsDriver:
         self.subscribed_sessions = list(subscribed_sessions or [])
         self.window_title_strict = window_title_strict
         self._http = httpx.AsyncClient(
-            timeout=httpx.Timeout(10.0, connect=3.0),
+            timeout=httpx.Timeout(20.0, connect=3.0),
             transport=http_transport,
             trust_env=False,
         )
@@ -353,7 +353,7 @@ class WindowsDriver:
                 f"{self.sender_url}/send",
                 json=payload,
                 headers=self._sender_headers(),
-                timeout=httpx.Timeout(15.0, connect=3.0),
+                timeout=httpx.Timeout(25.0, connect=3.0),
             )
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             return DriverSendOutcome(

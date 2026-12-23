@@ -95,6 +95,7 @@ class BridgeClient:
             "/v1/messages/send-text",
             params={"wait_ack": "true" if wait_ack else "false"},
             json=payload,
+            timeout=httpx.Timeout(45.0, connect=3.0),
         )
         if resp.status_code >= 400:
             try:

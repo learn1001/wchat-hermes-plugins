@@ -263,3 +263,77 @@ async def test_intent_gate_assistant_context_role_short_followup_and_http_451() 
     assert d_451.route == "error_fail_closed"
     assert d_451.reason == "typesafe_http_451"
     await gate.aclose()
+
+
+async def test_intent_gate_surfaces_turn_continuation_signals_for_topic_switch() -> None:
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "intent_action": {"choice": "reply_required", "confidence": 0.99},
+                    "should_reply": {"noul": 0.96},
+                }
+            },
+        )
+
+    client = TypeSafeIntentClient(api_key="test_key", transport=_mock_transport(handler))
+    gate = GroupIntentGate(typesafe_client=client, non_mention_cooldown_seconds=0.0)
+    now = int(time.time())
+
+    # Turn 1: Alice @Tim asks for an image -> mention fastpath
+    d1 = await gate.evaluate(
+        session_id="g3@chatroom",
+        chat_type="group",
+        group_name="机器人测试",
+        sender_name="Alice",
+        text="@Tim 给我出个美女图",
+        timestamp=now,
+        bot_names=["Tim", "Hermes助手"],
+    )
+    assert d1.allow is True
+    assert d1.route == "mention_fastpath"
+
+    # Bot replies refusing image generation
+    gate.record_message(
+        "g3@chatroom",
+        "Tim",
+        "我不能生成图片，但可以帮你写一段美女主题的绘图提示词。",
+        now + 2,
+        is_assistant=True,
+    )
+
+    # Turn 2: Same user immediately switches request without @Tim
+    d2 = await gate.evaluate(
+        session_id="g3@chatroom",
+        chat_type="group",
+        group_name="机器人测试",
+        sender_name="Alice",
+        text="那告诉我上海明天的天气",
+        timestamp=now + 6,
+        bot_names=["Tim", "Hermes助手"],
+    )
+    assert d2.allow is True
+    assert d2.route == "typesafe_approved"
+    cur = seen_payloads[-1]["state"]["current_message"]
+    assert cur["immediately_after_assistant_reply"] is True
+    assert cur["same_sender_as_last_user_addressed_to_assistant"] is True
+
+    # Another user speaking right after assistant reply gets same_sender=False
+    gate.record_message("g3@chatroom", "Tim", "上海明天多云 18-24°C", now + 9, is_assistant=True)
+    await gate.evaluate(
+        session_id="g3@chatroom",
+        chat_type="group",
+        group_name="机器人测试",
+        sender_name="Bob",
+        text="那帮我查一下北京明天天气呢",
+        timestamp=now + 12,
+        bot_names=["Tim", "Hermes助手"],
+    )
+    cur_bob = seen_payloads[-1]["state"]["current_message"]
+    assert cur_bob["immediately_after_assistant_reply"] is True
+    assert cur_bob["same_sender_as_last_user_addressed_to_assistant"] is False
+    await gate.aclose()

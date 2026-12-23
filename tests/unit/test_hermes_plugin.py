@@ -540,3 +540,111 @@ async def test_adapter_filters_system_recall_records_own_reply_and_distinct_send
 
     await gate.aclose()
     await b_client.aclose()
+
+
+async def test_adapter_ack_timeout_records_assistant_context_and_disables_ledger_replay() -> None:
+    seen_ts_payloads: list[dict[str, Any]] = []
+
+    def bridge_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/account":
+            return httpx.Response(200, json={"wxid": "wxid_bot", "display_name": "Tim", "aliases": []})
+        if request.url.path == "/v1/sessions":
+            return httpx.Response(
+                200,
+                json={"sessions": [{"session_id": "5480@chatroom", "chat_type": "group", "display_name": "机器人测试"}]},
+            )
+        if request.url.path.endswith("/members"):
+            return httpx.Response(200, json={"members": [{"userName": "wxid_bot", "groupNickname": "Tim", "isSelf": True}]})
+        if request.url.path.endswith("/messages"):
+            return httpx.Response(200, json={"messages": []})
+        if request.url.path == "/v1/messages/send-text":
+            body = json.loads(request.content.decode("utf-8"))
+            if "read_timeout" in body["text"]:
+                raise httpx.ReadTimeout("timed out waiting for bridge ack")
+            if "connect_error" in body["text"]:
+                raise httpx.ConnectError("bridge down")
+            if "awaiting_ack" in body["text"]:
+                return httpx.Response(200, json={"delivery_id": "dlv_wait", "state": "awaiting_ack"})
+            return httpx.Response(
+                200,
+                json={
+                    "delivery_id": "dlv_ack_to",
+                    "state": "unknown",
+                    "error_code": "ACK_TIMEOUT",
+                    "error_message": "Did not observe self-message echo within ACK timeout; retry suppressed",
+                },
+            )
+        return httpx.Response(404)
+
+    def typesafe_handler(request: httpx.Request) -> httpx.Response:
+        seen_ts_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    "intent_action": {"choice": "reply_required", "confidence": 1.0},
+                    "should_reply": {"noul": 0.97},
+                }
+            },
+        )
+
+    b_client = BridgeClient(base_url="http://127.0.0.1:18790", transport=httpx.MockTransport(bridge_handler))
+    ts_client = TypeSafeIntentClient(api_key="test_key", transport=httpx.MockTransport(typesafe_handler))
+    gate = GroupIntentGate(typesafe_client=ts_client, non_mention_cooldown_seconds=0.0)
+    adapter = WeixinBridgeAdapter(PlatformConfig(), bridge_client=b_client, intent_gate=gate)
+    await adapter._refresh_metadata()
+
+    # Opts out of Hermes at-least-once delivery ledger so 'Recovered reply' duplicate replays never fire
+    assert await adapter._record_delivery_obligation() is None
+
+    now = int(time.time())
+    assert await adapter.process_bridge_message(
+        {
+            "session_id": "5480@chatroom",
+            "sender_id": "wxid_u1",
+            "sender_name": "Alice",
+            "content": "@Tim 给我出个美女图",
+            "timestamp": now,
+            "platform_message_id": "m1",
+        }
+    ) is True
+
+    # Even when Bridge returns ACK_TIMEOUT (state='unknown'), UI send executed so Tim's reply MUST enter context
+    res_ack_to = await adapter.send("5480@chatroom", "我不能生成图片，但可以帮你写一段绘图提示词。")
+    assert res_ack_to.success is False
+    assert res_ack_to.retryable is False
+    assert res_ack_to.error_kind == "unknown"
+
+    # Follow-up message without @Tim MUST see Tim's reply + continuation flags in TypeSafe payload
+    assert await adapter.process_bridge_message(
+        {
+            "session_id": "5480@chatroom",
+            "sender_id": "wxid_u1",
+            "sender_name": "Alice",
+            "content": "那告诉我上海明天的天气",
+            "timestamp": now + 5,
+            "platform_message_id": "m2",
+        }
+    ) is True
+    assert len(seen_ts_payloads) == 1
+    recent = seen_ts_payloads[0]["state"]["group"]["recent_messages"]
+    assert recent[-1]["role"] == "assistant"
+    assert recent[-1]["sender"] == "Tim"
+    assert "不能生成图片" in recent[-1]["text"]
+    cur = seen_ts_payloads[0]["state"]["current_message"]
+    assert cur["immediately_after_assistant_reply"] is True
+    assert cur["same_sender_as_last_user_addressed_to_assistant"] is True
+
+    # awaiting_ack -> non-retryable unknown + recorded into context
+    res_wait = await adapter.send("5480@chatroom", "awaiting_ack reply")
+    assert res_wait.success is False and res_wait.retryable is False and res_wait.error_kind == "unknown"
+
+    # Post-connect ReadTimeout -> non-retryable unknown; pre-connect ConnectError -> retryable transient
+    res_rto = await adapter.send("5480@chatroom", "read_timeout reply")
+    assert res_rto.success is False and res_rto.retryable is False and res_rto.error_kind == "unknown"
+
+    res_conn = await adapter.send("5480@chatroom", "connect_error reply")
+    assert res_conn.success is False and res_conn.retryable is True and res_conn.error_kind == "transient"
+
+    await gate.aclose()
+    await b_client.aclose()
