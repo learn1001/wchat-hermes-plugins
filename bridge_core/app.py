@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from bridge_core.audit import AuditLogger
 from bridge_core.config import BridgeConfig, load_bridge_config, validate_sessions
 from bridge_core.drivers.base import PlatformDriver
+from bridge_core.drivers._weflow_common import is_self_sender
 from bridge_core.drivers.macos import MacOSDriver
 from bridge_core.drivers.synthetic import SyntheticDriver
 from bridge_core.drivers.windows import WindowsDriver
@@ -75,15 +76,10 @@ class BridgeRuntime:
         if dtype == "windows":
             return WindowsDriver(
                 read_backend=config.driver.windows.read_backend,
-                weflow_http_url=config.driver.windows.weflow_http_url,
-                weflow_ws_url=config.driver.windows.weflow_ws_url,
-                weflow_token=config.driver.windows.weflow_token,
-                weflow_http_poll_fallback=config.driver.windows.weflow_http_poll_fallback,
-                weflow_poll_interval_ms=config.driver.windows.weflow_poll_interval_ms,
-                chatlog_http_url=config.driver.windows.chatlog_http_url,
-                chatlog_poll_interval_ms=config.driver.windows.chatlog_poll_interval_ms,
                 wxexport_http_url=config.driver.windows.wxexport_http_url,
                 wxexport_poll_interval_ms=config.driver.windows.wxexport_poll_interval_ms,
+                chatlog_http_url=config.driver.windows.chatlog_http_url,
+                chatlog_poll_interval_ms=config.driver.windows.chatlog_poll_interval_ms,
                 sender_url=config.driver.windows.sender_url,
                 sender_token=config.driver.windows.sender_token,
                 my_wxid=config.my_wxid,
@@ -180,7 +176,7 @@ class BridgeRuntime:
                 or (
                     my_wxid
                     and any(
-                        str(m.get(k) or "").strip().lower() == my_wxid
+                        is_self_sender(str(m.get(k) or ""), my_wxid)
                         for k in ("platformId", "wxid", "username", "userName", "id")
                     )
                 )

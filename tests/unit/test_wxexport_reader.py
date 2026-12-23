@@ -278,9 +278,37 @@ def test_wal_fingerprint_invalidation_error_classification_and_loopback_guard(tm
 
     # Failure classification
     assert LiveWxExportBackend._classify_error(FileNotFoundError("WeChat data directory not found"))[0] == "DATA_DIR_NOT_FOUND"
+    assert LiveWxExportBackend._classify_error(RuntimeError("WeChat 4.x process not running"))[0] == "WECHAT_PROCESS_NOT_FOUND"
     assert LiveWxExportBackend._classify_error(RuntimeError("未能获取 4.x 密钥"))[0] == "KEY_CAPTURE_FAILED"
     assert LiveWxExportBackend._classify_error(RuntimeError("WAL frame checksum corrupt"))[0] == "WAL_CORRUPT_OR_BUSY"
     assert LiveWxExportBackend._classify_error(RuntimeError("发现多个账号，请用 --account 指定"))[0] == "ACCOUNT_SELECTION_ERROR"
+
+    # Root discovery prefers a directory containing a 4.x account over an empty/3.x default directory
+    legacy_dir = tmp_path / "WeChat Files"
+    legacy_dir.mkdir(exist_ok=True)
+    modern_dir = tmp_path / "xwechat_files"
+    modern_dir.mkdir(exist_ok=True)
+
+    class _FakeAcc:
+        def __init__(self, wxid: str, version: str) -> None:
+            self.wxid = wxid
+            self.version = version
+
+    def _fake_discover(path: Path):
+        if path == legacy_dir:
+            return [_FakeAcc("wxid_old", "3.x")]
+        if path == modern_dir:
+            return [_FakeAcc("wxid_new_c3f4", "4.x")]
+        return []
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    resolved = LiveWxExportBackend._discover_wechat_root(
+        None,
+        lambda: legacy_dir,
+        discover_fn=_fake_discover,
+        account_hint="wxid_new_c3f4",
+    )
+    assert resolved == modern_dir
 
     # Security: refuse non-loopback host bind
     monkeypatch.setenv("WXEXPORT_READER_HOST", "0.0.0.0")

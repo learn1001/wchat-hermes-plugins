@@ -11,9 +11,8 @@ param(
     [Parameter(Position = 2)]
     [string]$Arg2 = "",
     [string]$Profile = "",
-    [ValidateSet("", "wxexport", "weflow", "chatlog")]
+    [ValidateSet("", "wxexport", "chatlog")]
     [string]$ReadBackend = "",
-    [string]$WeFlowExe = "",
     [string]$ChatlogExe = ""
 )
 
@@ -37,36 +36,19 @@ function Import-DotEnv([string]$Path) {
         $line = $_.Trim()
         if ($line -and -not $line.StartsWith("#") -and $line.Contains("=")) {
             $parts = $line.Split("=", 2)
-            [Environment]::SetEnvironmentVariable($parts[0].Trim(), $parts[1].Trim(), "Process")
+            $key = $parts[0].Trim()
+            $val = $parts[1].Trim()
+            if (($val.StartsWith('"') -and $val.EndsWith('"')) -or ($val.StartsWith("'") -and $val.EndsWith("'"))) {
+                if ($val.Length -ge 2) { $val = $val.Substring(1, $val.Length - 2) }
+            }
+            if ($key) {
+                [Environment]::SetEnvironmentVariable($key, $val, "Process")
+            }
         }
     }
 }
 
-function Find-ReadBackendExe([string]$Kind) {
-    if ($Kind -eq "weflow") {
-        $candidates = @()
-        if ($WeFlowExe) { $candidates += $WeFlowExe }
-        if ($env:WEFLOW_EXE) { $candidates += $env:WEFLOW_EXE }
-        foreach ($cmdName in @("weflow-lite", "weflow")) {
-            $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
-            if ($cmd) { $candidates += $cmd.Source }
-        }
-        if ($env:LOCALAPPDATA) {
-            $candidates += (Join-Path $env:LOCALAPPDATA "Programs\WeFlow-Lite\WeFlow-Lite.exe")
-            $candidates += (Join-Path $env:LOCALAPPDATA "WeFlow-Lite\WeFlow-Lite.exe")
-            $candidates += (Join-Path $env:LOCALAPPDATA "Programs\WeFlow\WeFlow-Lite.exe")
-            $candidates += (Join-Path $env:LOCALAPPDATA "Programs\WeFlow\WeFlow.exe")
-            $candidates += (Join-Path $env:LOCALAPPDATA "WeFlow\WeFlow.exe")
-        }
-        if ($env:ProgramFiles) {
-            $candidates += (Join-Path $env:ProgramFiles "WeFlow-Lite\WeFlow-Lite.exe")
-            $candidates += (Join-Path $env:ProgramFiles "WeFlow\WeFlow.exe")
-        }
-        foreach ($c in $candidates) {
-            if ($c -and (Test-Path $c)) { return $c }
-        }
-        return ""
-    }
+function Find-ChatlogExe {
     $candidates = @()
     if ($ChatlogExe) { $candidates += $ChatlogExe }
     if ($env:CHATLOG_EXE) { $candidates += $env:CHATLOG_EXE }
@@ -103,7 +85,17 @@ function Cmd-Doctor {
     Write-Host "[INFO] Python: $py"
     $wc = Get-Process -Name "WeChat", "Weixin" -ErrorAction SilentlyContinue
     if ($wc) { Write-Host "[OK] WeChat process running" } else { Write-Host "[WARN] WeChat process not detected" }
-    if (Test-Path (Join-Path $WchatRoot ".env")) { Write-Host "[OK] wchat .env exists" } else { Write-Host "[WARN] wchat .env missing" }
+    if (Test-Path (Join-Path $WchatRoot ".env")) {
+        Write-Host "[OK] wchat .env exists"
+        Import-DotEnv (Join-Path $WchatRoot ".env")
+        if (-not $env:BRIDGE_API_TOKEN) {
+            Write-Host "[WARN] BRIDGE_API_TOKEN is empty in .env — Bridge Core will refuse to start in Windows mode (fail-closed)"
+        } elseif ($env:BRIDGE_API_TOKEN -eq "change_me_to_random_hex") {
+            Write-Host "[WARN] BRIDGE_API_TOKEN is still placeholder 'change_me_to_random_hex' — replace with a random hex secret"
+        }
+    } else {
+        Write-Host "[WARN] wchat .env missing (copy .env.example -> .env and set BRIDGE_API_TOKEN)"
+    }
     if (Test-Path (Join-Path $WchatRoot "config\bridge.windows.yaml")) { Write-Host "[OK] bridge.windows.yaml present" }
 
     try {
@@ -111,7 +103,7 @@ function Cmd-Doctor {
         if ($LASTEXITCODE -eq 0) {
             Write-Host "[OK] Python deps importable (httpx, yaml, dotenv, uiautomation)"
         } else {
-            Write-Host "[WARN] Missing Windows deps. Run: uv venv .venv; uv pip install --python .venv\Scripts\python.exe -e `".[windows]`""
+            Write-Host "[WARN] Missing Windows deps. Run: uv venv .venv; uv pip install --python .venv\Scripts\python.exe -e `".[windows-wxexport]`""
         }
     } catch {
         Write-Host "[WARN] Python dependency probe failed: $_"
@@ -121,18 +113,14 @@ function Cmd-Doctor {
     if ($wxExportOk) {
         Write-Host "[OK] wxexport_reader ready (python -m wxexport_reader)"
     } else {
-        Write-Host "[INFO] wxexport not installed in venv yet (install via: uv pip install --python .venv\Scripts\python.exe -e `".[windows-wxexport]`")"
+        Write-Host "[WARN] wxexport not installed in venv yet (install via: uv pip install --python .venv\Scripts\python.exe -e `".[windows-wxexport]`")"
     }
-    $wfExe = Find-ReadBackendExe "weflow"
-    $clExe = Find-ReadBackendExe "chatlog"
-    if ($wfExe) { Write-Host "[OK] WeFlow / WeFlow-Lite executable found: $wfExe" } else { Write-Host "[INFO] WeFlow-Lite.exe / WeFlow.exe not auto-detected (download WeFlow-Lite-<ver>-x64-Setup.exe from https://github.com/hicccc77/WeFlow/releases or set WEFLOW_EXE / -WeFlowExe)" }
-    if ($clExe) { Write-Host "[OK] chatlog executable found: $clExe" } else { Write-Host "[INFO] chatlog.exe not auto-detected (optional; set CHATLOG_EXE or -ChatlogExe if using chatlog)" }
+    $clExe = Find-ChatlogExe
+    if ($clExe) { Write-Host "[OK] chatlog executable found (optional): $clExe" } else { Write-Host "[INFO] chatlog.exe not detected (optional; only needed if using -ReadBackend chatlog)" }
 
     $ports = @(
         @{ Port = 5035; Label = "wxexport_reader HTTP read backend" },
-        @{ Port = 5030; Label = "chatlog HTTP read backend" },
-        @{ Port = 5031; Label = "WeFlow HTTP read backend" },
-        @{ Port = 5032; Label = "WeFlow WS read push" },
+        @{ Port = 5030; Label = "chatlog HTTP read backend (optional)" },
         @{ Port = 5034; Label = "windows_sender UIA write service" },
         @{ Port = 18790; Label = "Bridge Core" }
     )
@@ -141,15 +129,11 @@ function Cmd-Doctor {
         $listening = Test-PortListening $p.Port
         $tag = if ($listening) { "[OK] listening" } else { "[INFO] not listening" }
         Write-Host ("    port {0,-5} ({1}): {2}" -f $p.Port, $p.Label, $tag)
-        if ($listening -and ($p.Port -in 5035, 5030, 5031, 5032)) { $readUp = $true }
+        if ($listening -and ($p.Port -in 5035, 5030)) { $readUp = $true }
     }
     if (-not $readUp) {
-        Write-Host "[WARN] No read backend listening on 5035 (wxexport_reader), 5031/5032 (WeFlow), or 5030 (chatlog). Official WeChat alone only supports sending."
-        Write-Host "       Next step Option A (wxexport_reader, recommended for WeChat 4.2.x):"
-        Write-Host "         pip install wxexport, then run: .\scripts\win_stack.ps1 start -ReadBackend wxexport"
-        Write-Host "       Next step Option B (WeFlow-Lite, standalone Windows installer — not a pip/npm package):"
-        Write-Host "         Download WeFlow-Lite-<version>-x64-Setup.exe from https://github.com/hicccc77/WeFlow/releases, install & open it, decrypt DB, enable Settings -> API Service (port 5031)."
-        Write-Host "       Next step Option C (chatlog, if you already have chatlog.exe): Run 'chatlog key && chatlog decrypt && chatlog server' (port 5030), then start with '-ReadBackend chatlog'."
+        Write-Host "[INFO] No read backend listening yet on 5035 (wxexport_reader) or 5030 (chatlog)."
+        Write-Host "       Start the full stack with: .\scripts\win_stack.ps1 start"
     }
 }
 
@@ -186,8 +170,11 @@ switch ($Command) {
     "doctor" { Cmd-Doctor }
     "start" {
         Import-DotEnv (Join-Path $WchatRoot ".env")
+        if (-not $env:BRIDGE_API_TOKEN -and ($env:WCHAT_ALLOW_INSECURE_NO_AUTH -notin @("1", "true", "yes"))) {
+            throw "BRIDGE_API_TOKEN must be configured in .env before starting Bridge Core in Windows mode."
+        }
         [Environment]::SetEnvironmentVariable("WCHAT_BRIDGE_CONFIG", (Join-Path $WchatRoot "config\bridge.windows.yaml"), "Process")
-        $effectiveBackend = if ($ReadBackend) { $ReadBackend } elseif ($env:WCHAT_WINDOWS_READ_BACKEND) { $env:WCHAT_WINDOWS_READ_BACKEND } else { "weflow" }
+        $effectiveBackend = if ($ReadBackend) { $ReadBackend } elseif ($env:WCHAT_WINDOWS_READ_BACKEND) { $env:WCHAT_WINDOWS_READ_BACKEND } else { "wxexport" }
         if ($ReadBackend) {
             [Environment]::SetEnvironmentVariable("WCHAT_WINDOWS_READ_BACKEND", $ReadBackend, "Process")
         }
@@ -195,12 +182,23 @@ switch ($Command) {
         if ($effectiveBackend -eq "wxexport" -and -not (Test-PortListening 5035)) {
             if (Find-WxExportReader) {
                 Start-Bg "wxexport_reader" @("-m", "wxexport_reader")
-                Start-Sleep -Seconds 2
+                Write-Host "[wxexport_reader] waiting for initial key capture & DB decrypt (up to 30s)..."
+                $wxUrl = if ($env:WXEXPORT_HTTP_URL) { $env:WXEXPORT_HTTP_URL.TrimEnd("/") } else { "http://127.0.0.1:5035" }
+                for ($i = 0; $i -lt 30; $i++) {
+                    Start-Sleep -Seconds 1
+                    try {
+                        $rh = Invoke-RestMethod -Uri "$wxUrl/health" -TimeoutSec 25
+                        Write-Host "[wxexport_reader] health: $($rh | ConvertTo-Json -Compress)"
+                        break
+                    } catch {
+                        # Still starting up
+                    }
+                }
             } else {
                 Write-Host "[WARN] wxexport mode selected but wxexport is not installed in venv. Run: uv pip install --python .venv\Scripts\python.exe -e `".[windows-wxexport]`""
             }
         } elseif ($effectiveBackend -eq "chatlog" -and -not (Test-PortListening 5030)) {
-            $clExe = Find-ReadBackendExe "chatlog"
+            $clExe = Find-ChatlogExe
             if ($clExe) {
                 $clPidFile = Join-Path $PidDir "chatlog.pid"
                 $clOut = Join-Path $LogDir "chatlog.out.log"
@@ -211,24 +209,26 @@ switch ($Command) {
             } else {
                 Write-Host "[WARN] chatlog mode selected but port 5030 is not listening and chatlog.exe was not found."
             }
-        } elseif ($effectiveBackend -eq "weflow" -and -not (Test-PortListening 5031)) {
-            $wfExe = Find-ReadBackendExe "weflow"
-            if ($wfExe) {
-                Write-Host "[INFO] Launching WeFlow-Lite ($wfExe) — ensure Settings -> API Service is enabled on port 5031."
-                Start-Process -FilePath $wfExe | Out-Null
-                Start-Sleep -Seconds 2
-            } else {
-                Write-Host "[WARN] WeFlow HTTP (5031) is not listening and WeFlow-Lite.exe was not found. Download WeFlow-Lite-<version>-x64-Setup.exe from https://github.com/hicccc77/WeFlow/releases and enable API Service, or switch to -ReadBackend chatlog."
-            }
         }
 
         Start-Bg "windows_sender" @("-m", "windows_sender")
         Start-Bg "bridge_core" @("-m", "bridge_core")
-        Start-Sleep -Seconds 2
-        $health = Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/health"
+        $health = $null
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 500
+            try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/health" -TimeoutSec 5
+                break
+            } catch {
+                # Wait for Bridge Core startup
+            }
+        }
+        if (-not $health) {
+            throw "Bridge Core did not become healthy on 127.0.0.1:18790; check logs\stack\bridge_core.err.log"
+        }
         $health | ConvertTo-Json -Compress
         if (-not $health.online) {
-            Write-Host "[WARN] Bridge Core and windows_sender are running, but read backend ($effectiveBackend) is NOT online (online=false). Check wxexport_reader (5035/health), WeFlow (5031/5032), or chatlog (5030)."
+            Write-Host "[WARN] Bridge Core and windows_sender are running, but read backend ($effectiveBackend) is NOT online (online=false). Check http://127.0.0.1:5035/health or logs\stack\wxexport_reader.err.log."
         }
     }
     "stop" {
@@ -238,7 +238,7 @@ switch ($Command) {
         Stop-Bg "chatlog"
     }
     "status" {
-        foreach ($url in @("http://127.0.0.1:5035/health", "http://127.0.0.1:5030/api/v1/session?limit=1&format=json", "http://127.0.0.1:5031/health", "http://127.0.0.1:5034/health", "http://127.0.0.1:18790/v1/health")) {
+        foreach ($url in @("http://127.0.0.1:5035/health", "http://127.0.0.1:5030/api/v1/session?limit=1&format=json", "http://127.0.0.1:5034/health", "http://127.0.0.1:18790/v1/health")) {
             try {
                 $r = Invoke-RestMethod -Uri $url -TimeoutSec 3
                 Write-Host "$url => $($r | ConvertTo-Json -Compress)"
@@ -249,9 +249,21 @@ switch ($Command) {
     }
     "discover-groups" {
         Import-DotEnv (Join-Path $WchatRoot ".env")
-        $headers = @{ "X-Bridge-Token" = $env:BRIDGE_API_TOKEN }
-        $res = Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/sessions?limit=100" -Headers $headers
-        $res.sessions | Where-Object { $_.chat_type -eq "group" -and ($Arg1 -eq "" -or $_.display_name -like "*$Arg1*") } | Format-Table session_id, display_name
+        $effectiveBackend = if ($ReadBackend) { $ReadBackend } elseif ($env:WCHAT_WINDOWS_READ_BACKEND) { $env:WCHAT_WINDOWS_READ_BACKEND } else { "wxexport" }
+        $baseUrl = if ($effectiveBackend -eq "chatlog") {
+            if ($env:CHATLOG_HTTP_URL) { $env:CHATLOG_HTTP_URL.TrimEnd("/") } else { "http://127.0.0.1:5030" }
+        } else {
+            if ($env:WXEXPORT_HTTP_URL) { $env:WXEXPORT_HTTP_URL.TrimEnd("/") } else { "http://127.0.0.1:5035" }
+        }
+        $res = Invoke-RestMethod -Uri "$baseUrl/api/v1/session?format=json&limit=200" -TimeoutSec 15
+        $items = if ($res.items) { $res.items } else { $res }
+        $items |
+            Where-Object {
+                ($_.userName -like "*@chatroom") -and
+                ($Arg1 -eq "" -or $_.userName -like "*$Arg1*" -or $_.nickName -like "*$Arg1*")
+            } |
+            Select-Object @{ Name = "session_id"; Expression = { $_.userName } }, @{ Name = "display_name"; Expression = { $_.nickName } } |
+            Format-Table -AutoSize
     }
     "test-send" {
         if (-not $Arg1 -or -not $Arg2) { throw "Usage: .\win_stack.ps1 test-send <session_id> <text>" }

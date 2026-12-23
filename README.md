@@ -32,7 +32,7 @@
 ```mermaid
 flowchart LR
     WC["个人微信客户端<br/>(macOS / Windows)"]
-    READ["本地读端<br/>macOS: WeFlow (5031/5032)<br/>Windows: wxexport_reader (5035) / WeFlow / chatlog"]
+    READ["本地读端<br/>macOS: weflow-api-cli (5031/5032)<br/>Windows: wxexport_reader (5035) / chatlog (5030)"]
     WRITE["本地写端<br/>macOS: WeChatBridge (5033)<br/>Windows: windows_sender (5034)"]
     BC["Bridge Core (127.0.0.1:18790)<br/>SQLite WAL · 串行发送队列 · 白名单 · 审计脱敏"]
     IG["TypeSafe AI System One<br/>非 @ 意图门控 + 10条上下文"]
@@ -56,7 +56,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | **Phase 0** | macOS 基线验证 | 已完成 | 验证 `WeChatBridge` 与 `weflow-api-cli` 本地读写链路与合成测试 |
 | **Phase 1** | Bridge Core + TypeSafe Gate + Hermes Plugin | 已完成 | 完成核心桥接、群聊门控、Hermes 插件及单测/集成测试 |
-| **Phase 2** | Windows 本地客户端适配 | 代码已完成（待 Windows 真机实测） | 内置 `windows_sender`（Win32 锁屏检测 + UIA）及 `WindowsDriver`（WeFlow / Chatlog 双读端） |
+| **Phase 2** | Windows 本地客户端适配 | 代码已完成 | 内置 `windows_sender`（Win32 锁屏检测 + UIA）、`wxexport_reader`（微信 4.2.x 本地只读适配）及 `WindowsDriver` |
 | **Phase 3** | WeChat MCP Server | 规划中 | 基于 Bridge Core 封装标准 MCP Server 与通用 Webhook/WS 适配 |
 | **Phase 4** | Linux 容器化部署 | 规划中 | Docker / Selkies 等容器化微信桌面运行方案 |
 
@@ -71,8 +71,8 @@ flowchart LR
 │   │   ├── base.py                     # 驱动抽象接口
 │   │   ├── _weflow_common.py           # WeFlow ChatLab 消息标准化公共解析
 │   │   ├── synthetic.py                # 合成测试驱动
-│   │   ├── macos.py                    # macOS 驱动（WeFlow + WeChatBridge）
-│   │   └── windows.py                  # Windows 驱动（WeFlow / Chatlog + windows_sender）
+│   │   ├── macos.py                    # macOS 驱动（weflow-api-cli + WeChatBridge）
+│   │   └── windows.py                  # Windows 驱动（wxexport_reader / chatlog + windows_sender）
 │   ├── app.py                          # REST + WebSocket API 入口
 │   ├── audit.py                        # 敏感信息脱敏审计日志
 │   ├── config.py                       # YAML + Env 配置加载
@@ -127,7 +127,7 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 # Windows 真机完整依赖（windows_sender + 内置 wxexport_reader 读端，推荐微信 4.2.x）：
 # pip install -e ".[dev,windows-wxexport]"
-# 若仅安装写端依赖（外部 WeFlow-Lite / chatlog 读端）：
+# 若仅安装写端依赖（外部 chatlog 读端）：
 # pip install -e ".[dev,windows]"
 ```
 
@@ -197,16 +197,15 @@ macOS 联调需配合辅助功能（Accessibility）权限、WeFlow 读端及 `W
 
 Windows 相关代码**全部位于本仓库内，零依赖 macOS 第三方仓库**：
 - **写端（发消息）**：使用仓库内置 `windows_sender`（`127.0.0.1:5034`），直接通过 Win32 `OpenInputDesktop` 拦截锁屏/RDP 断开状态，并用 `uiautomation` 严格校验 `expectedWindowTitle` 后发送消息。
-- **读端（收消息）**：支持三种本地读端，按需切换：
-  - **内置 `wxexport_reader`（推荐，微信 4.2.x）**：安装 `pip install -e ".[windows-wxexport]"` 后由 `win_stack.ps1 start -ReadBackend wxexport` 自动拉起（`127.0.0.1:5035`），基于 `wxexport` 只读解密本地数据库并自动合并 WAL 增量，不依赖外部 GUI 运行时
-  - **Windows 版 WeFlow-Lite（可选）**：从 [WeFlow Releases](https://github.com/hicccc77/WeFlow/releases) 下载 `WeFlow-Lite-<version>-x64-Setup.exe` 安装并开启本地 HTTP API（默认 `http://127.0.0.1:5031`）
-  - **Windows 版 Go `chatlog`（备选）**：若本地已有 `chatlog.exe` 归档或社区 Fork，可对接默认 `http://127.0.0.1:5030`（原上游仓库已下线）
+- **读端（收消息）**：默认使用仓库内置读端，无需额外桌面软件：
+  - **内置 `wxexport_reader`（默认，适配微信 4.2.x）**：安装 `pip install -e ".[windows-wxexport]"` 后由 `win_stack.ps1 start` 自动拉起（`127.0.0.1:5035`），基于 `wxexport` 只读解密本地数据库并自动合并 WAL 增量
+  - **Go `chatlog`（可选备选）**：若本地已有 `chatlog.exe` 归档或社区 Fork，可传 `-ReadBackend chatlog` 对接 `http://127.0.0.1:5030`（原上游仓库已下线）
 
 PowerShell 一键管理命令：
 
 ```powershell
 .\scripts\win_stack.ps1 doctor
-.\scripts\win_stack.ps1 start -ReadBackend wxexport
+.\scripts\win_stack.ps1 start
 .\scripts\win_stack.ps1 status
 .\scripts\win_stack.ps1 discover-groups
 .\scripts\win_stack.ps1 test-send "你的群@chatroom" "测试消息"
@@ -214,7 +213,7 @@ PowerShell 一键管理命令：
 .\scripts\win_stack.ps1 stop
 ```
 
-（若读端切换为 WeFlow-Lite 或 Go `chatlog`，可传 `-ReadBackend weflow` / `-ReadBackend chatlog`，或在 `.env` 中设置 `WCHAT_WINDOWS_READ_BACKEND`。）
+（若读端切换为 Go `chatlog`，可传 `-ReadBackend chatlog`，或在 `.env` 中设置 `WCHAT_WINDOWS_READ_BACKEND=chatlog`。）
 
 详细步骤请参阅 [docs/windows-hermes-testing.md](docs/windows-hermes-testing.md)（Windows 完整部署、读端配置、启动顺序与排障手册）。
 
@@ -240,7 +239,7 @@ PowerShell 一键管理命令：
 .venv/bin/pytest -v
 ```
 
-当前测试覆盖 Bridge Core 状态机、游标防重放、白名单护栏、TypeSafe 意图门控、Hermes 插件注册、Windows 发送端与双读端驱动（以及 macOS 合成 WeFlow 端到端链路）。
+当前测试覆盖 Bridge Core 状态机、游标防重放、白名单护栏、TypeSafe 意图门控、Hermes 插件注册、Windows 发送端与 `wxexport_reader` / `chatlog` 驱动（以及 macOS 合成 `weflow-api-cli` 端到端链路）。
 
 ---
 

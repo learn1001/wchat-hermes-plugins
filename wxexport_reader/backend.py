@@ -73,18 +73,49 @@ class LiveWxExportBackend:
         return cache_dir
 
     @staticmethod
-    def _discover_wechat_root(configured: Optional[Path], default_fn: Any) -> Path:
+    def _discover_wechat_root(
+        configured: Optional[Path],
+        default_fn: Any,
+        *,
+        discover_fn: Any = None,
+        account_hint: Optional[str] = None,
+    ) -> Path:
         if configured is not None:
             return configured
+
+        candidates: list[Path] = []
         default_root = Path(default_fn())
-        if default_root.exists():
-            return default_root
-        # Generic fallback scan on Windows when WeChat stores xwechat_files on another drive
+        candidates.append(default_root)
+        home_modern = Path.home() / "xwechat_files"
+        if home_modern not in candidates:
+            candidates.append(home_modern)
         if os.name == "nt":
-            for drive in ("C:", "D:", "E:", "F:"):
+            for drive in ("C:", "D:", "E:", "F:", "G:"):
                 cand = Path(f"{drive}\\xwechat_files")
-                if cand.is_dir():
+                if cand not in candidates:
+                    candidates.append(cand)
+
+        if discover_fn is not None:
+            fallback_4x: Optional[Path] = None
+            for cand in candidates:
+                if not cand.is_dir():
+                    continue
+                try:
+                    found = [a for a in discover_fn(cand) if getattr(a, "version", "") == "4.x"]
+                except Exception:
+                    continue
+                if not found:
+                    continue
+                if account_hint and any(getattr(a, "wxid", "") == account_hint for a in found):
                     return cand
+                if fallback_4x is None:
+                    fallback_4x = cand
+            if fallback_4x is not None:
+                return fallback_4x
+
+        for cand in candidates:
+            if cand.is_dir():
+                return cand
         return default_root
 
     @staticmethod
@@ -150,6 +181,8 @@ class LiveWxExportBackend:
         lower = msg.lower()
         if "未发现可用的微信数据目录" in msg or "not found" in lower or "does not exist" in lower:
             return "DATA_DIR_NOT_FOUND", msg
+        if "process not running" in lower or "未检测到微信进程" in msg:
+            return "WECHAT_PROCESS_NOT_FOUND", msg
         if "多个账号" in msg or "未找到账号" in msg:
             return "ACCOUNT_SELECTION_ERROR", msg
         if "未能获取" in msg or "密钥" in msg:
@@ -198,6 +231,13 @@ class LiveWxExportBackend:
 
         missing = [rel for rel in db_paths if rel not in valid]
         if missing or force_recapture:
+            try:
+                from wxexport.key.memory4 import find_pids
+
+                if not find_pids(("Weixin.exe",)):
+                    raise RuntimeError("WeChat 4.x process not running (Weixin.exe not found); start and log in to WeChat")
+            except ImportError:
+                pass
             captured = capture_keys(account.root, lambda _m: None)
             if captured:
                 merged = dict(valid)
@@ -242,7 +282,12 @@ class LiveWxExportBackend:
 
             try:
                 cache_dir = self._ensure_cache_dir()
-                wechat_root = self._discover_wechat_root(self.config.wechat_root, default_wechat_root)
+                wechat_root = self._discover_wechat_root(
+                    self.config.wechat_root,
+                    default_wechat_root,
+                    discover_fn=discover,
+                    account_hint=self.config.account,
+                )
                 if not wechat_root.is_dir():
                     raise FileNotFoundError(f"WeChat data directory not found: {wechat_root}")
 

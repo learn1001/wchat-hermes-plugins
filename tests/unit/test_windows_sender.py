@@ -158,14 +158,14 @@ def test_win_stack_ps1_avoids_powershell_automatic_args_param() -> None:
     assert "function Start-Bg([string]$Name, [string[]]$PythonArgs)" in content
     assert "[string[]]$Args)" not in content
     assert "[string]$ReadBackend" in content
-    assert "[string]$WeFlowExe" in content
     assert "[string]$ChatlogExe" in content
-    assert "WeFlow-Lite.exe" in content
-    assert "hicccc77/WeFlow/releases" in content
     assert "function Find-WxExportReader" in content
     assert '"wxexport"' in content
     assert "wxexport_reader" in content
     assert "5035" in content
+    assert "/api/v1/session?format=json&limit=200" in content
+    assert "WeFlow" not in content
+    assert "weflow" not in content.lower()
 
 
 def test_windows_header_title_verification_blocks_sidebar_searchbox_and_substring() -> None:
