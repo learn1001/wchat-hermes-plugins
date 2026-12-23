@@ -25,9 +25,13 @@ dev = [
 windows = [
     "uiautomation>=2.0.20,<3.0.0",
 ]
+windows-wxexport = [
+    "uiautomation>=2.0.20,<3.0.0",
+    "wxexport>=0.2.5",
+]
 
 [tool.setuptools.packages.find]
-include = ["bridge_core*", "hermes_plugin*", "windows_sender*"]
+include = ["bridge_core*", "hermes_plugin*", "windows_sender*", "wxexport_reader*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

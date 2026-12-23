@@ -82,6 +82,8 @@ class BridgeRuntime:
                 weflow_poll_interval_ms=config.driver.windows.weflow_poll_interval_ms,
                 chatlog_http_url=config.driver.windows.chatlog_http_url,
                 chatlog_poll_interval_ms=config.driver.windows.chatlog_poll_interval_ms,
+                wxexport_http_url=config.driver.windows.wxexport_http_url,
+                wxexport_poll_interval_ms=config.driver.windows.wxexport_poll_interval_ms,
                 sender_url=config.driver.windows.sender_url,
                 sender_token=config.driver.windows.sender_token,
                 my_wxid=config.my_wxid,

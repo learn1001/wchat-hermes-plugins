@@ -490,3 +490,107 @@ async def test_windows_driver_timeout_is_uncertain_and_poll_uses_svr_id() -> Non
     await driver.poll_weflow_once(_on_msg)
     assert len(received) == 2
     await driver._http.aclose()
+
+
+async def test_windows_driver_wxexport_backend_end_to_end_and_wal_dedup(tmp_path: Path, monkeypatch) -> None:
+    import hashlib
+    import sqlite3
+
+    from tests.unit.test_wxexport_reader import _StaticPlainBackend, create_synthetic_plain4
+    from wxexport_reader.server import create_reader_app
+
+    room_id = "555666@chatroom"
+    plain_root = tmp_path / "plain4"
+    msg_db = create_synthetic_plain4(
+        plain_root,
+        room_id=room_id,
+        self_base_wxid="wxid_bot_demo",
+        alice_wxid="wxid_alice_demo",
+    )
+    reader_backend = _StaticPlainBackend(plain_root, account_wxid="wxid_bot_demo_c3f4")
+    reader_app = create_reader_app(reader_backend)
+
+    driver = WindowsDriver(
+        read_backend="wxexport",
+        wxexport_http_url="http://wxexport.local",
+        sender_url="http://wxexport.local",
+        my_wxid="wxid_bot_demo_c3f4",
+        subscribed_sessions=[room_id],
+        http_transport=httpx.ASGITransport(app=reader_app),
+    )
+
+    # Health reports online=True when database_ready=True, online=False when degraded
+    status_ok = await driver.get_account_status()
+    assert status_ok.online is True
+    reader_backend.ready = False
+    status_deg = await driver.get_account_status()
+    assert status_deg.online is False
+    reader_backend.ready = True
+
+    sessions = await driver.list_sessions()
+    assert sessions[0]["username"] == room_id
+    assert sessions[0]["displayName"] == "测试研发群"
+
+    members = await driver.get_group_members(room_id)
+    self_member = next(m for m in members if m["userName"] == "wxid_bot_demo")
+    assert self_member["groupNickname"] == "小赫机器人"
+    assert self_member["isSelf"] is True
+
+    received: list[NormalizedMessage] = []
+
+    async def _on_msg(m: NormalizedMessage) -> None:
+        received.append(m)
+
+    # First poll establishes baseline without replaying existing 4 messages
+    await driver.poll_wxexport_once(_on_msg)
+    assert received == []
+
+    # Append a new external message and a self message (simulating WAL merge)
+    table = "Msg_" + hashlib.md5(room_id.encode("utf-8")).hexdigest()
+    mdb = sqlite3.connect(str(msg_db))
+    mdb.execute(
+        f'INSERT INTO "{table}" VALUES (5, "svr_105", 1, 1, 1766456050, 1766456050005, ?, NULL)',
+        ("wxid_alice_demo:\n@小赫机器人 请帮我看下日志",),
+    )
+    mdb.execute(
+        f'INSERT INTO "{table}" VALUES (6, "svr_106", 1, 2, 1766456051, 1766456051006, ?, NULL)',
+        ("已收到日志请求",),
+    )
+    mdb.commit()
+    mdb.close()
+
+    await driver.poll_wxexport_once(_on_msg)
+    assert [m.platform_message_id for m in received] == ["svr_105", "svr_106"]
+    assert received[0].is_self is False
+    assert received[0].sender_name == "群内Alice"
+    assert received[1].is_self is True
+    assert received[1].sender_id == "wxid_bot_demo"
+
+    # Subsequent poll without changes (or WAL re-read) must NOT emit duplicates
+    await driver.poll_wxexport_once(_on_msg)
+    assert len(received) == 2
+
+    # Missing isSelf field still resolves self via suffix-tolerant MY_WXID matching
+    norm_self = driver._normalize_chatlog_item(
+        room_id,
+        {"id": "svr_107", "localId": 7, "time": 1766456060, "sender": "wxid_bot_demo", "type": 1, "content": "自发"},
+    )
+    assert norm_self.is_self is True
+
+    # Config loader picks up wxexport env overrides
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    bridge_yaml = tmp_path / "bridge.windows.yaml"
+    bridge_yaml.write_text("driver:\n  type: windows\n", encoding="utf-8")
+    sessions_yaml = tmp_path / "sessions.yaml"
+    sessions_yaml.write_text("sessions: []\n", encoding="utf-8")
+    monkeypatch.setenv("WCHAT_WINDOWS_READ_BACKEND", "wxexport")
+    monkeypatch.setenv("WXEXPORT_HTTP_URL", "http://127.0.0.1:5035")
+    monkeypatch.setenv("WXEXPORT_POLL_INTERVAL_MS", "900")
+    cfg = load_bridge_config(bridge_yaml=bridge_yaml, sessions_yaml=sessions_yaml, env_file=env_file)
+    assert cfg.driver.windows.read_backend == "wxexport"
+    assert cfg.driver.windows.wxexport_http_url == "http://127.0.0.1:5035"
+    assert cfg.driver.windows.wxexport_poll_interval_ms == 900
+
+    await driver._http.aclose()
+    reader_backend.close()

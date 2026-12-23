@@ -66,7 +66,7 @@ class WindowsDriver:
     def __init__(
         self,
         *,
-        read_backend: Literal["weflow", "chatlog"] = "weflow",
+        read_backend: Literal["weflow", "chatlog", "wxexport"] = "weflow",
         weflow_http_url: str = "http://127.0.0.1:5031",
         weflow_ws_url: str = "ws://127.0.0.1:5032",
         weflow_token: str = "",
@@ -74,6 +74,8 @@ class WindowsDriver:
         weflow_poll_interval_ms: int = 1000,
         chatlog_http_url: str = "http://127.0.0.1:5030",
         chatlog_poll_interval_ms: int = 800,
+        wxexport_http_url: str = "http://127.0.0.1:5035",
+        wxexport_poll_interval_ms: int = 800,
         sender_url: str = "http://127.0.0.1:5034",
         sender_token: str = "",
         my_wxid: str = "wxid_bot_test",
@@ -91,6 +93,8 @@ class WindowsDriver:
         self.weflow_poll_interval_s = max(0.2, weflow_poll_interval_ms / 1000.0)
         self.chatlog_http_url = chatlog_http_url.rstrip("/")
         self.chatlog_poll_interval_s = max(0.15, chatlog_poll_interval_ms / 1000.0)
+        self.wxexport_http_url = wxexport_http_url.rstrip("/")
+        self.wxexport_poll_interval_s = max(0.15, wxexport_poll_interval_ms / 1000.0)
         self.sender_url = sender_url.rstrip("/")
         self.sender_token = sender_token.strip()
         self.my_wxid = my_wxid
@@ -108,6 +112,7 @@ class WindowsDriver:
         self._realtime_connected = False
         self._chatlog_poll_state: dict[str, dict[str, Any]] = {}
         self._weflow_poll_state: dict[str, dict[str, Any]] = {}
+        self._wxexport_poll_state: dict[str, dict[str, Any]] = {}
 
     async def start(self) -> None:
         self._stopped = False
@@ -133,18 +138,28 @@ class WindowsDriver:
             "X-API-Key": self.weflow_token,
         }
 
+    def _chatlog_like_url(self) -> str:
+        return self.wxexport_http_url if self.read_backend == "wxexport" else self.chatlog_http_url
+
     def _normalize_chatlog_item(self, session_id: str, item: dict[str, Any]) -> NormalizedMessage:
         raw_type = int(item.get("type") if item.get("type") is not None else 1)
         ts = _parse_iso_or_epoch_ts(item.get("time") or item.get("createTime") or item.get("timestamp"))
         seq_val = int(item.get("seq") or 0)
         sender_id = str(item.get("sender") or item.get("senderUsername") or session_id).strip()
         is_self = bool(item.get("isSelf")) or is_self_sender(sender_id, self.my_wxid)
-        svr_id = str(item.get("id") or item.get("serverId") or seq_val or "")
+        local_id = int(item.get("localId")) if item.get("localId") is not None else None
+        raw_id = item.get("id") or item.get("serverId")
+        if raw_id not in (None, "", 0, "0"):
+            svr_id = str(raw_id).strip()
+        elif local_id is not None:
+            svr_id = f"local_{local_id}_{ts}"
+        else:
+            svr_id = str(seq_val or "")
         return NormalizedMessage(
             session_id=session_id,
             chat_type=chat_type_for_session(session_id),
             platform_message_id=svr_id,
-            local_id=int(item.get("localId")) if item.get("localId") is not None else None,
+            local_id=local_id,
             sort_seq=seq_val or ts * 1000,
             timestamp=ts,
             sender_id=sender_id,
@@ -174,10 +189,23 @@ class WindowsDriver:
                         headers=headers,
                     )
                     read_ok = r2.status_code == 200
+            elif self.read_backend == "wxexport":
+                r = await self._http.get(f"{self.wxexport_http_url}/health")
+                if r.status_code == 200:
+                    data = r.json()
+                    read_ok = data.get("status") == "ok" and bool(data.get("database_ready"))
+                    if not read_ok:
+                        logger.warning(
+                            "wxexport_reader degraded (%s): %s",
+                            data.get("error_code") or data.get("status"),
+                            data.get("detail") or "database not ready",
+                        )
             else:
                 r = await self._http.get(f"{self.chatlog_http_url}/api/v1/session", params={"limit": 1, "format": "json"})
                 read_ok = r.status_code == 200
-        except Exception:
+        except Exception as exc:
+            if self.read_backend == "wxexport":
+                logger.warning("wxexport_reader health check failed (%s)", exc)
             read_ok = False
 
         send_ok = False
@@ -217,9 +245,12 @@ class WindowsDriver:
             resp.raise_for_status()
             return list(resp.json().get("sessions", []))
 
+        params: dict[str, Any] = {"format": "json", "limit": limit}
+        if keyword:
+            params["keyword"] = keyword
         resp = await self._http.get(
-            f"{self.chatlog_http_url}/api/v1/session",
-            params={"format": "json", "limit": limit},
+            f"{self._chatlog_like_url()}/api/v1/session",
+            params=params,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -245,7 +276,7 @@ class WindowsDriver:
             return list(resp.json().get("contacts", []))
 
         resp = await self._http.get(
-            f"{self.chatlog_http_url}/api/v1/contact",
+            f"{self._chatlog_like_url()}/api/v1/contact",
             params={"keyword": keyword, "format": "json"},
         )
         resp.raise_for_status()
@@ -264,7 +295,7 @@ class WindowsDriver:
             return normalize_weflow_chatlab_messages(session_id, resp.json(), my_wxid=self.my_wxid, offset=offset)
 
         resp = await self._http.get(
-            f"{self.chatlog_http_url}/api/v1/chatlog",
+            f"{self._chatlog_like_url()}/api/v1/chatlog",
             params={"talker": session_id, "limit": limit, "offset": offset, "format": "json"},
         )
         resp.raise_for_status()
@@ -283,7 +314,7 @@ class WindowsDriver:
             return list(resp.json().get("members", []))
 
         resp = await self._http.get(
-            f"{self.chatlog_http_url}/api/v1/chatroom",
+            f"{self._chatlog_like_url()}/api/v1/chatroom",
             params={"keyword": session_id, "format": "json"},
         )
         resp.raise_for_status()
@@ -299,6 +330,8 @@ class WindowsDriver:
             return
         if self.read_backend == "weflow":
             self._sub_task = asyncio.create_task(self._weflow_ws_loop(on_message))
+        elif self.read_backend == "wxexport":
+            self._sub_task = asyncio.create_task(self._wxexport_poll_loop(on_message))
         else:
             self._sub_task = asyncio.create_task(self._chatlog_poll_loop(on_message))
 
@@ -404,6 +437,23 @@ class WindowsDriver:
                         self._realtime_connected = False
                         logger.debug("WeFlow HTTP fallback poll error (%s)", poll_exc)
                     await asyncio.sleep(self.weflow_poll_interval_s)
+        self._realtime_connected = False
+
+    async def poll_wxexport_once(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
+        """Single poll cycle over subscribed sessions for local wxexport_reader backend."""
+        await self._poll_sessions_once(self._wxexport_poll_state, on_message)
+
+    async def _wxexport_poll_loop(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
+        while not self._stopped:
+            try:
+                await self.poll_wxexport_once(on_message)
+                self._realtime_connected = True
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self._realtime_connected = False
+                logger.warning("wxexport poll error (%s)", exc)
+            await asyncio.sleep(self.wxexport_poll_interval_s)
         self._realtime_connected = False
 
     async def poll_chatlog_once(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:

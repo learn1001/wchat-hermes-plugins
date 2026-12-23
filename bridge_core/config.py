@@ -29,7 +29,7 @@ class MacOSDriverConfig(BaseModel):
 
 
 class WindowsDriverConfig(BaseModel):
-    read_backend: Literal["weflow", "chatlog"] = "weflow"
+    read_backend: Literal["weflow", "chatlog", "wxexport"] = "weflow"
     weflow_http_url: str = "http://127.0.0.1:5031"
     weflow_ws_url: str = "ws://127.0.0.1:5032"
     weflow_token: str = ""
@@ -37,6 +37,8 @@ class WindowsDriverConfig(BaseModel):
     weflow_poll_interval_ms: int = 1000
     chatlog_http_url: str = "http://127.0.0.1:5030"
     chatlog_poll_interval_ms: int = 800
+    wxexport_http_url: str = "http://127.0.0.1:5035"
+    wxexport_poll_interval_ms: int = 800
     sender_url: str = "http://127.0.0.1:5034"
     sender_token: str = ""
     window_title_strict: bool = True
@@ -135,7 +137,7 @@ def load_bridge_config(
         cfg.driver.windows.weflow_token = os.environ["WEFLOW_API_TOKEN"].strip()
     if os.getenv("WCHAT_WINDOWS_READ_BACKEND"):
         rb = os.environ["WCHAT_WINDOWS_READ_BACKEND"].strip().lower()
-        if rb in {"weflow", "chatlog"}:
+        if rb in {"weflow", "chatlog", "wxexport"}:
             cfg.driver.windows.read_backend = rb  # type: ignore[assignment]
     if os.getenv("WEFLOW_HTTP_URL"):
         cfg.driver.windows.weflow_http_url = os.environ["WEFLOW_HTTP_URL"].strip()
@@ -143,4 +145,11 @@ def load_bridge_config(
         cfg.driver.windows.weflow_ws_url = os.environ["WEFLOW_WS_URL"].strip()
     if os.getenv("CHATLOG_HTTP_URL"):
         cfg.driver.windows.chatlog_http_url = os.environ["CHATLOG_HTTP_URL"].strip()
+    if os.getenv("WXEXPORT_HTTP_URL"):
+        cfg.driver.windows.wxexport_http_url = os.environ["WXEXPORT_HTTP_URL"].strip()
+    if os.getenv("WXEXPORT_POLL_INTERVAL_MS"):
+        try:
+            cfg.driver.windows.wxexport_poll_interval_ms = int(os.environ["WXEXPORT_POLL_INTERVAL_MS"].strip())
+        except ValueError:
+            pass
     return cfg

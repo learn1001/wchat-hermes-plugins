@@ -32,7 +32,7 @@
 ```mermaid
 flowchart LR
     WC["个人微信客户端<br/>(macOS / Windows)"]
-    READ["本地读端<br/>macOS: WeFlow (5031/5032)<br/>Windows: WeFlow 或 Go chatlog (5030/5031/5032)"]
+    READ["本地读端<br/>macOS: WeFlow (5031/5032)<br/>Windows: wxexport_reader (5035) / WeFlow / chatlog"]
     WRITE["本地写端<br/>macOS: WeChatBridge (5033)<br/>Windows: windows_sender (5034)"]
     BC["Bridge Core (127.0.0.1:18790)<br/>SQLite WAL · 串行发送队列 · 白名单 · 审计脱敏"]
     IG["TypeSafe AI System One<br/>非 @ 意图门控 + 10条上下文"]
@@ -84,6 +84,10 @@ flowchart LR
 ├── windows_sender/                     # Windows 自包含写端服务（Win32 ctypes + uiautomation）
 │   ├── backend.py                      # 锁屏/RDP检测、微信窗口定位、标题校验与 UIA 发送
 │   └── server.py                       # HTTP 服务（127.0.0.1:5034，GET /health, POST /send）
+├── wxexport_reader/                    # Windows 本地只读 HTTP 读端（基于 wxexport，适配微信 4.2.x）
+│   ├── parser.py                       # 明文 SQLite / ext_buffer protobuf 解析与消息标准化
+│   ├── backend.py                      # wxexport 密钥缓存、WAL 增量合并与降级诊断
+│   └── server.py                       # 回环 HTTP 服务（127.0.0.1:5035，兼容 chatlog 契约）
 ├── hermes_plugin/weixin_bridge/        # Hermes Agent 独立平台插件
 │   ├── plugin.yaml                     # 插件清单与声明工具/环境变量
 │   ├── adapter.py                      # WeixinBridgeAdapter(BasePlatformAdapter) 与 register(ctx)
@@ -121,7 +125,9 @@ flowchart LR
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
-# Windows 真机发送端还需安装 UIA 依赖：
+# Windows 真机完整依赖（windows_sender + 内置 wxexport_reader 读端，推荐微信 4.2.x）：
+# pip install -e ".[dev,windows-wxexport]"
+# 若仅安装写端依赖（外部 WeFlow-Lite / chatlog 读端）：
 # pip install -e ".[dev,windows]"
 ```
 
@@ -191,15 +197,16 @@ macOS 联调需配合辅助功能（Accessibility）权限、WeFlow 读端及 `W
 
 Windows 相关代码**全部位于本仓库内，零依赖 macOS 第三方仓库**：
 - **写端（发消息）**：使用仓库内置 `windows_sender`（`127.0.0.1:5034`），直接通过 Win32 `OpenInputDesktop` 拦截锁屏/RDP 断开状态，并用 `uiautomation` 严格校验 `expectedWindowTitle` 后发送消息。
-- **读端（收消息）**：需在 Windows 本机单独安装微信数据库读取服务（**不是 pip/npm 包**，推荐 WeFlow-Lite）：
-  - **Windows 版 WeFlow-Lite（推荐）**：从 [WeFlow Releases](https://github.com/hicccc77/WeFlow/releases) 下载 `WeFlow-Lite-<version>-x64-Setup.exe` 安装并开启本地 HTTP API（默认 `http://127.0.0.1:5031`，仅开 HTTP 无 WS 时自动增量轮询兜底）
+- **读端（收消息）**：支持三种本地读端，按需切换：
+  - **内置 `wxexport_reader`（推荐，微信 4.2.x）**：安装 `pip install -e ".[windows-wxexport]"` 后由 `win_stack.ps1 start -ReadBackend wxexport` 自动拉起（`127.0.0.1:5035`），基于 `wxexport` 只读解密本地数据库并自动合并 WAL 增量，不依赖外部 GUI 运行时
+  - **Windows 版 WeFlow-Lite（可选）**：从 [WeFlow Releases](https://github.com/hicccc77/WeFlow/releases) 下载 `WeFlow-Lite-<version>-x64-Setup.exe` 安装并开启本地 HTTP API（默认 `http://127.0.0.1:5031`）
   - **Windows 版 Go `chatlog`（备选）**：若本地已有 `chatlog.exe` 归档或社区 Fork，可对接默认 `http://127.0.0.1:5030`（原上游仓库已下线）
 
 PowerShell 一键管理命令：
 
 ```powershell
 .\scripts\win_stack.ps1 doctor
-.\scripts\win_stack.ps1 start
+.\scripts\win_stack.ps1 start -ReadBackend wxexport
 .\scripts\win_stack.ps1 status
 .\scripts\win_stack.ps1 discover-groups
 .\scripts\win_stack.ps1 test-send "你的群@chatroom" "测试消息"
@@ -207,7 +214,7 @@ PowerShell 一键管理命令：
 .\scripts\win_stack.ps1 stop
 ```
 
-（若读端使用 Go `chatlog`，请在 [config/bridge.windows.yaml](config/bridge.windows.yaml) 中将 `read_backend` 设为 `"chatlog"`。）
+（若读端切换为 WeFlow-Lite 或 Go `chatlog`，可传 `-ReadBackend weflow` / `-ReadBackend chatlog`，或在 `.env` 中设置 `WCHAT_WINDOWS_READ_BACKEND`。）
 
 详细步骤请参阅 [docs/windows-hermes-testing.md](docs/windows-hermes-testing.md)（Windows 完整部署、读端配置、启动顺序与排障手册）。
 

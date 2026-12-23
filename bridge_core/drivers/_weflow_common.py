@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
 from bridge_core.models import ChatType, MessageKind, NormalizedMessage
+
+_ACCOUNT_SUFFIX_RE = re.compile(r"_[0-9a-f]{4}$")
 
 CHATLAB_KIND_MAP = {
     0: MessageKind.TEXT,
@@ -27,9 +30,11 @@ def chat_type_for_session(session_id: str) -> ChatType:
 def is_self_sender(sender_id: str, my_wxid: str) -> bool:
     if not sender_id or not my_wxid:
         return False
-    s = sender_id.lower()
-    m = my_wxid.lower()
-    return s == m or s.startswith(f"{m}_") or m.startswith(f"{s}_")
+    s = sender_id.strip().lower()
+    m = my_wxid.strip().lower()
+    if s == m or s.startswith(f"{m}_") or m.startswith(f"{s}_"):
+        return True
+    return _ACCOUNT_SUFFIX_RE.sub("", s) == _ACCOUNT_SUFFIX_RE.sub("", m)
 
 
 def _extract_mentions(raw_msg: dict[str, Any], payload: Optional[dict[str, Any]] = None) -> list[str]:

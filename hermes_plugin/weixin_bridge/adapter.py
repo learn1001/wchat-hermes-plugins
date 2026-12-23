@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import time
 import uuid
 from typing import Any, Mapping, Optional
@@ -41,12 +42,17 @@ _PLATFORM_HINT = (
 )
 
 
+_ACCOUNT_SUFFIX_RE = re.compile(r"_[0-9a-f]{4}$")
+
+
 def _wxid_matches(candidate: Any, my_wxid: str) -> bool:
     c = str(candidate or "").strip().lower()
     m = (my_wxid or "").strip().lower()
     if not c or not m:
         return False
-    return c == m or c.startswith(f"{m}_") or m.startswith(f"{c}_")
+    if c == m or c.startswith(f"{m}_") or m.startswith(f"{c}_"):
+        return True
+    return _ACCOUNT_SUFFIX_RE.sub("", c) == _ACCOUNT_SUFFIX_RE.sub("", m)
 
 
 def _extract_self_group_names(members: list[dict[str, Any]], my_wxid: str) -> list[str]:

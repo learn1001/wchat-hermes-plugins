@@ -7,7 +7,7 @@ server:
 driver:
   type: "windows"
   windows:
-    read_backend: "weflow"             # weflow (5031/5032) | chatlog (5030)
+    read_backend: "weflow"             # wxexport (5035) | weflow (5031/5032) | chatlog (5030)
     weflow_http_url: "http://127.0.0.1:5031"
     weflow_ws_url: "ws://127.0.0.1:5032"
     weflow_token: ""                   # 可通过环境变量 WEFLOW_API_TOKEN 覆盖
@@ -15,6 +15,8 @@ driver:
     weflow_poll_interval_ms: 1000
     chatlog_http_url: "http://127.0.0.1:5030"
     chatlog_poll_interval_ms: 800
+    wxexport_http_url: "http://127.0.0.1:5035"
+    wxexport_poll_interval_ms: 800
     sender_url: "http://127.0.0.1:5034"
     sender_token: ""                   # 可通过环境变量 WINDOWS_SENDER_TOKEN 覆盖
     window_title_strict: true

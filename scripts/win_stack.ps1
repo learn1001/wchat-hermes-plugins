@@ -11,7 +11,7 @@ param(
     [Parameter(Position = 2)]
     [string]$Arg2 = "",
     [string]$Profile = "",
-    [ValidateSet("", "weflow", "chatlog")]
+    [ValidateSet("", "wxexport", "weflow", "chatlog")]
     [string]$ReadBackend = "",
     [string]$WeFlowExe = "",
     [string]$ChatlogExe = ""
@@ -79,6 +79,16 @@ function Find-ReadBackendExe([string]$Kind) {
     return ""
 }
 
+function Find-WxExportReader {
+    $py = Get-VenvPython
+    try {
+        & $py -c "import wxexport, wxexport_reader" 2>$null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
 function Test-PortListening([int]$Port) {
     try {
         return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
@@ -107,12 +117,19 @@ function Cmd-Doctor {
         Write-Host "[WARN] Python dependency probe failed: $_"
     }
 
+    $wxExportOk = Find-WxExportReader
+    if ($wxExportOk) {
+        Write-Host "[OK] wxexport_reader ready (python -m wxexport_reader)"
+    } else {
+        Write-Host "[INFO] wxexport not installed in venv yet (install via: uv pip install --python .venv\Scripts\python.exe -e `".[windows-wxexport]`")"
+    }
     $wfExe = Find-ReadBackendExe "weflow"
     $clExe = Find-ReadBackendExe "chatlog"
     if ($wfExe) { Write-Host "[OK] WeFlow / WeFlow-Lite executable found: $wfExe" } else { Write-Host "[INFO] WeFlow-Lite.exe / WeFlow.exe not auto-detected (download WeFlow-Lite-<ver>-x64-Setup.exe from https://github.com/hicccc77/WeFlow/releases or set WEFLOW_EXE / -WeFlowExe)" }
     if ($clExe) { Write-Host "[OK] chatlog executable found: $clExe" } else { Write-Host "[INFO] chatlog.exe not auto-detected (optional; set CHATLOG_EXE or -ChatlogExe if using chatlog)" }
 
     $ports = @(
+        @{ Port = 5035; Label = "wxexport_reader HTTP read backend" },
         @{ Port = 5030; Label = "chatlog HTTP read backend" },
         @{ Port = 5031; Label = "WeFlow HTTP read backend" },
         @{ Port = 5032; Label = "WeFlow WS read push" },
@@ -124,13 +141,15 @@ function Cmd-Doctor {
         $listening = Test-PortListening $p.Port
         $tag = if ($listening) { "[OK] listening" } else { "[INFO] not listening" }
         Write-Host ("    port {0,-5} ({1}): {2}" -f $p.Port, $p.Label, $tag)
-        if ($listening -and ($p.Port -in 5030, 5031, 5032)) { $readUp = $true }
+        if ($listening -and ($p.Port -in 5035, 5030, 5031, 5032)) { $readUp = $true }
     }
     if (-not $readUp) {
-        Write-Host "[WARN] No read backend listening on 5030 (chatlog) or 5031/5032 (WeFlow). Official WeChat alone only supports sending."
-        Write-Host "       Next step Option A (WeFlow-Lite, standalone Windows installer — not a pip/npm package):"
+        Write-Host "[WARN] No read backend listening on 5035 (wxexport_reader), 5031/5032 (WeFlow), or 5030 (chatlog). Official WeChat alone only supports sending."
+        Write-Host "       Next step Option A (wxexport_reader, recommended for WeChat 4.2.x):"
+        Write-Host "         pip install wxexport, then run: .\scripts\win_stack.ps1 start -ReadBackend wxexport"
+        Write-Host "       Next step Option B (WeFlow-Lite, standalone Windows installer — not a pip/npm package):"
         Write-Host "         Download WeFlow-Lite-<version>-x64-Setup.exe from https://github.com/hicccc77/WeFlow/releases, install & open it, decrypt DB, enable Settings -> API Service (port 5031)."
-        Write-Host "       Next step Option B (chatlog, if you already have chatlog.exe): Run 'chatlog key && chatlog decrypt && chatlog server' (port 5030), then start with '-ReadBackend chatlog'."
+        Write-Host "       Next step Option C (chatlog, if you already have chatlog.exe): Run 'chatlog key && chatlog decrypt && chatlog server' (port 5030), then start with '-ReadBackend chatlog'."
     }
 }
 
@@ -173,7 +192,14 @@ switch ($Command) {
             [Environment]::SetEnvironmentVariable("WCHAT_WINDOWS_READ_BACKEND", $ReadBackend, "Process")
         }
 
-        if ($effectiveBackend -eq "chatlog" -and -not (Test-PortListening 5030)) {
+        if ($effectiveBackend -eq "wxexport" -and -not (Test-PortListening 5035)) {
+            if (Find-WxExportReader) {
+                Start-Bg "wxexport_reader" @("-m", "wxexport_reader")
+                Start-Sleep -Seconds 2
+            } else {
+                Write-Host "[WARN] wxexport mode selected but wxexport is not installed in venv. Run: uv pip install --python .venv\Scripts\python.exe -e `".[windows-wxexport]`""
+            }
+        } elseif ($effectiveBackend -eq "chatlog" -and -not (Test-PortListening 5030)) {
             $clExe = Find-ReadBackendExe "chatlog"
             if ($clExe) {
                 $clPidFile = Join-Path $PidDir "chatlog.pid"
@@ -202,16 +228,17 @@ switch ($Command) {
         $health = Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/health"
         $health | ConvertTo-Json -Compress
         if (-not $health.online) {
-            Write-Host "[WARN] Bridge Core and windows_sender are running, but read backend ($effectiveBackend) is NOT online (online=false). Messages cannot be received until WeFlow (5031/5032) or chatlog (5030) is active."
+            Write-Host "[WARN] Bridge Core and windows_sender are running, but read backend ($effectiveBackend) is NOT online (online=false). Check wxexport_reader (5035/health), WeFlow (5031/5032), or chatlog (5030)."
         }
     }
     "stop" {
         Stop-Bg "bridge_core"
         Stop-Bg "windows_sender"
+        Stop-Bg "wxexport_reader"
         Stop-Bg "chatlog"
     }
     "status" {
-        foreach ($url in @("http://127.0.0.1:5030/api/v1/session?limit=1&format=json", "http://127.0.0.1:5031/health", "http://127.0.0.1:5034/health", "http://127.0.0.1:18790/v1/health")) {
+        foreach ($url in @("http://127.0.0.1:5035/health", "http://127.0.0.1:5030/api/v1/session?limit=1&format=json", "http://127.0.0.1:5031/health", "http://127.0.0.1:5034/health", "http://127.0.0.1:18790/v1/health")) {
             try {
                 $r = Invoke-RestMethod -Uri $url -TimeoutSec 3
                 Write-Host "$url => $($r | ConvertTo-Json -Compress)"
