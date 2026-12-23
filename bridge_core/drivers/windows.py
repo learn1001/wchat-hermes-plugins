@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Literal, Optional
@@ -337,6 +338,35 @@ class WindowsDriver:
                 logger.warning("chatlog poll error (%s)", exc)
             await asyncio.sleep(self.chatlog_poll_interval_s)
         self._realtime_connected = False
+
+    async def prepare_send_targets(self, targets: list[dict[str, str]]) -> dict[str, Any]:
+        """Ask local windows_sender to auto-open/detach allowlisted chats at startup (non-fatal)."""
+        if not targets:
+            return {"prepared": True, "skipped": True, "results": []}
+        auto_raw = os.getenv("WINDOWS_SENDER_AUTO_PREPARE", "true").strip().lower()
+        if auto_raw in {"0", "false", "no", "off"}:
+            return {"prepared": False, "skipped": True, "reason": "disabled_by_env", "results": []}
+        try:
+            resp = await self._http.post(
+                f"{self.sender_url}/prepare",
+                json={"targets": targets},
+                headers=self._sender_headers(),
+                timeout=httpx.Timeout(30.0, connect=3.0),
+            )
+            body = resp.json() if resp.content else {}
+            if resp.status_code == 200:
+                routes = [f"{r.get('expectedWindowTitle') or r.get('target')}={r.get('route')}" for r in (body.get("results") or [])]
+                logger.info("Windows sender startup prepare finished: %s", ", ".join(routes) or "ok")
+                return body
+            logger.warning(
+                "Windows sender startup prepare returned HTTP %s (%s)",
+                resp.status_code,
+                body.get("error_code") or body.get("detail") or resp.text[:160],
+            )
+            return {"prepared": False, "error_code": body.get("error_code") or f"HTTP_{resp.status_code}", "results": []}
+        except Exception as exc:
+            logger.warning("Windows sender startup prepare skipped (%s)", exc)
+            return {"prepared": False, "error_code": "WINDOWS_SENDER_PREPARE_ERROR", "detail": str(exc), "results": []}
 
     async def verify_and_send_text(
         self,

@@ -498,3 +498,43 @@ async def test_windows_driver_wxexport_backend_end_to_end_and_wal_dedup(tmp_path
 
     await driver._http.aclose()
     reader_backend.close()
+
+
+async def test_windows_driver_startup_prepare_targets_and_env_toggle(monkeypatch) -> None:
+    seen_prepare: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/prepare":
+            seen_prepare.append((request.headers.get("X-Sender-Token", ""), json.loads(request.content.decode("utf-8"))))
+            return httpx.Response(
+                200,
+                json={
+                    "prepared": True,
+                    "results": [
+                        {"target": "机器人测试", "expectedWindowTitle": "机器人测试", "prepared": True, "route": "detached_created"}
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    driver = WindowsDriver(
+        read_backend="wxexport",
+        sender_url="http://127.0.0.1:5034",
+        sender_token="win_tok",
+        http_transport=httpx.MockTransport(handler),
+    )
+
+    monkeypatch.delenv("WINDOWS_SENDER_AUTO_PREPARE", raising=False)
+    res = await driver.prepare_send_targets([{"target": "机器人测试", "expectedWindowTitle": "机器人测试"}])
+    assert res["prepared"] is True
+    assert len(seen_prepare) == 1
+    assert seen_prepare[0][0] == "win_tok"
+    assert seen_prepare[0][1]["targets"] == [{"target": "机器人测试", "expectedWindowTitle": "机器人测试"}]
+
+    # Env toggle disables auto-prepare cleanly
+    monkeypatch.setenv("WINDOWS_SENDER_AUTO_PREPARE", "false")
+    res_off = await driver.prepare_send_targets([{"target": "机器人测试", "expectedWindowTitle": "机器人测试"}])
+    assert res_off["skipped"] is True
+    assert len(seen_prepare) == 1
+
+    await driver.stop()

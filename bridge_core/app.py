@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
@@ -58,6 +59,7 @@ class BridgeRuntime:
             ack_timeout_seconds=config.send_policy.ack_timeout_seconds,
             ui_send_cooldown_ms=config.send_policy.ui_send_cooldown_ms,
         )
+        self._prepare_task: Optional[asyncio.Task[None]] = None
 
     def _build_driver(self, config: BridgeConfig) -> PlatformDriver:
         dtype = config.driver.type.lower()
@@ -211,7 +213,32 @@ class BridgeRuntime:
                 pass
         await self.driver.subscribe_events(self.handle_driver_message)
 
+        prepare_fn = getattr(self.driver, "prepare_send_targets", None)
+        if callable(prepare_fn):
+            send_targets = [
+                {"target": b.search_target, "expectedWindowTitle": b.resolved_window_title()}
+                for b in self.guard.list_bindings()
+                if b.allow_send
+            ]
+            if send_targets:
+                async def _run_prepare() -> None:
+                    try:
+                        await prepare_fn(send_targets)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("Background send-target preparation failed: %s", exc)
+
+                self._prepare_task = asyncio.create_task(_run_prepare())
+
     async def stop(self) -> None:
+        if self._prepare_task and not self._prepare_task.done():
+            self._prepare_task.cancel()
+            try:
+                await self._prepare_task
+            except asyncio.CancelledError:
+                pass
+            self._prepare_task = None
         await self.send_queue.shutdown()
         await self.driver.stop()
         self.store.close()

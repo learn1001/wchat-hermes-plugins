@@ -8,15 +8,27 @@ from fastapi.testclient import TestClient
 
 from windows_sender.backend import (
     DesktopState,
+    OcrBox,
+    SendContext,
     TitleVerifyResult,
     Win32UIABackend,
     _com_thread_scope,
     _compute_chat_header_rect,
+    _compute_detached_input_click_point,
+    _compute_idle_ms,
+    _compute_main_input_click_point,
+    _compute_session_sidebar_rect,
     _configure_win32_prototypes,
     _encode_bgra_to_png,
+    _find_detached_chat_window_in_root,
+    _find_ocr_box_matching_popout_menu,
+    _find_ocr_box_matching_title,
+    _is_wechat_process_name,
+    _list_detached_chat_titles_in_root,
     _match_header_ocr_lines,
     _matches_chat_header_title,
     _normalize_ocr_line,
+    _parse_winrt_ocr_boxes,
     _verify_title_in_uia_tree,
     _verify_title_with_uia_and_ocr,
     _with_com_thread,
@@ -424,3 +436,393 @@ def test_wechat42_qt_opaque_window_header_ocr_verification_and_fail_closed() -> 
         )
         assert r_diag.status_code == 200
         assert db.pasted_texts == ["仅诊断"]
+
+
+def test_detached_window_discovery_enforces_wechat_process_ownership_and_exact_title() -> None:
+    class _Win:
+        def __init__(self, name: str, cls: str, pid: int, hwnd: int) -> None:
+            self.Name = name
+            self.ClassName = cls
+            self.ProcessId = pid
+            self.NativeWindowHandle = hwnd
+
+    class _Root:
+        def __init__(self, wins) -> None:
+            self._wins = wins
+
+        def GetChildren(self):
+            return self._wins
+
+    proc_names = {
+        100: r"C:\Windows\System32\notepad.exe",
+        200: r"D:\Weixin\Weixin.exe",
+        300: r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    }
+    root = _Root(
+        [
+            _Win("机器人测试", "Notepad", 100, 1001),                    # Non-WeChat process -> MUST be ignored!
+            _Win("机器人测试", "Chrome_WidgetWin_1", 300, 1002),         # Non-WeChat process -> MUST be ignored!
+            _Win("微信", "Qt51514QWindowIcon", 200, 1003),              # Main WeChat window -> excluded
+            _Win("机器人测试2(5)", "Qt51514QWindowIcon", 200, 1004),     # Substring title -> MUST be ignored!
+            _Win("机器人测试(5)", "Qt51514QWindowIcon", 200, 1005),      # Exact WeChat detached chat window!
+        ]
+    )
+
+    assert _is_wechat_process_name(r"D:\Weixin\Weixin.exe") is True
+    assert _is_wechat_process_name(r"C:\Program Files\Tencent\WeChat\WeChat.exe") is True
+    assert _is_wechat_process_name(r"C:\Windows\System32\notepad.exe") is False
+
+    matched = _find_detached_chat_window_in_root(
+        root,
+        "机器人测试",
+        wechat_pids=set(),
+        get_process_name=lambda pid: proc_names.get(pid, ""),
+        exclude_hwnds={1003},
+    )
+    assert matched is not None
+    assert matched.NativeWindowHandle == 1005
+
+    # When no WeChat detached window matches, Notepad/Chrome with same title is NEVER returned
+    assert (
+        _find_detached_chat_window_in_root(
+            _Root([_Win("机器人测试", "Notepad", 100, 1001)]),
+            "机器人测试",
+            wechat_pids={200},
+            get_process_name=lambda pid: proc_names.get(pid, ""),
+        )
+        is None
+    )
+
+    titles = _list_detached_chat_titles_in_root(
+        root,
+        wechat_pids={200},
+        get_process_name=lambda pid: proc_names.get(pid, ""),
+    )
+    assert titles == ["机器人测试2(5)", "机器人测试(5)"]
+
+    # Safe composer click geometry & 32-bit tick wrap-around math
+    pt = _compute_detached_input_click_point((100, 50, 700, 650))
+    assert pt is not None
+    assert 100 < pt[0] < 400  # safely left of bottom-right Send button
+    assert 550 <= pt[1] <= 600
+    assert _compute_detached_input_click_point((0, 0, 150, 150)) is None
+
+    assert _compute_idle_ms(5000, 3500) == 1500
+    assert _compute_idle_ms(100, 0xFFFFFF00) == 356  # wraps cleanly across 2^32
+
+
+def test_windows_sender_detached_first_fastpath_detached_only_and_session_restore() -> None:
+    from contextlib import contextmanager
+
+    class _DetachedBackend(FakeDesktopBackend):
+        def __init__(self, detached_windows: set[str]) -> None:
+            super().__init__()
+            self.detached_windows = set(detached_windows)
+            self.idle_threshold_ms = 1200
+            self.events: list[str] = []
+            self._active_detached: str = ""
+
+        def list_detached_chat_titles(self) -> list[str]:
+            return sorted(self.detached_windows)
+
+        def wait_for_user_idle(self) -> tuple[bool, int]:
+            self.events.append("wait_idle")
+            return True, 1500
+
+        @contextmanager
+        def ui_session(self):
+            self.events.append("session_enter")
+            try:
+                yield SendContext()
+            finally:
+                self.events.append("session_restore")
+
+        def try_focus_detached_chat(self, expected_title: str) -> bool:
+            self.events.append(f"try_detached:{expected_title}")
+            if expected_title in self.detached_windows:
+                self._active_detached = expected_title
+                return True
+            self._active_detached = ""
+            return False
+
+        def verify_detached_chat_title_detail(self, expected_title: str) -> TitleVerifyResult:
+            if self._active_detached == expected_title:
+                return TitleVerifyResult(verified=True, method="detached_window", detail="matched")
+            return TitleVerifyResult(verified=False, method="detached_window", error_code="WINDOW_TITLE_MISMATCH")
+
+    # 1. Detached window open -> skips Ctrl+F search completely, waits for idle, restores desktop in finally
+    b1 = _DetachedBackend({"机器人测试"})
+    with TestClient(create_sender_app(b1, require_expected_title=True, detached_only=False)) as client:
+        h = client.get("/health").json()
+        assert h["detached_chat_windows"] == ["机器人测试"]
+        assert h["detached_only"] is False
+        assert h["idle_threshold_ms"] == 1200
+
+        r = client.post(
+            "/send",
+            json={"target": "机器人测试", "text": "独立窗口直发", "expectedWindowTitle": "机器人测试"},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["executed"] is True
+        assert body["route"] == "detached_window"
+        assert b1.opened_targets == []  # ZERO Ctrl+F search!
+        assert b1.pasted_texts == ["独立窗口直发"]
+        assert b1.events == ["wait_idle", "session_enter", "try_detached:机器人测试", "session_restore"]
+
+    # 2. detached_only=True with no detached window -> 422 DETACHED_WINDOW_NOT_FOUND, never searches or pastes, still restores
+    b2 = _DetachedBackend(set())
+    with TestClient(create_sender_app(b2, require_expected_title=True, detached_only=True)) as client:
+        r = client.post(
+            "/send",
+            json={"target": "机器人测试", "text": "拒绝回退搜索", "expectedWindowTitle": "机器人测试"},
+        )
+        assert r.status_code == 422
+        assert r.json()["error_code"] == "DETACHED_WINDOW_NOT_FOUND"
+        assert b2.opened_targets == []
+        assert b2.pasted_texts == []
+        assert b2.events[-1] == "session_restore"
+
+    # 3. detached_only=False with no detached window -> smoothly falls back to main window search
+    b3 = _DetachedBackend(set())
+    b3.active_title = "机器人测试"
+    with TestClient(create_sender_app(b3, require_expected_title=True, detached_only=False)) as client:
+        r = client.post(
+            "/send",
+            json={"target": "机器人测试", "text": "主窗口回退", "expectedWindowTitle": "机器人测试"},
+        )
+        assert r.status_code == 200
+        assert r.json()["route"] == "main_window_search"
+        assert b3.opened_targets == ["机器人测试"]
+        assert b3.pasted_texts == ["主窗口回退"]
+        assert b3.events[-1] == "session_restore"
+
+
+def test_send_context_captures_and_restores_clipboard_focus_cursor_and_nested_com() -> None:
+    # Nested _com_thread_scope calls CoInitialize/CoUninitialize only once at outermost boundary
+    com_calls: list[str] = []
+
+    class _Ole:
+        def CoInitialize(self, _arg: object) -> int:
+            com_calls.append("init")
+            return 0
+
+        def CoUninitialize(self) -> None:
+            com_calls.append("uninit")
+
+    tl = threading.local()
+    with _com_thread_scope(_Ole(), tl):
+        tl.active_chat_window = "detached_handle"
+        with _com_thread_scope(_Ole(), tl):
+            assert tl.active_chat_window == "detached_handle"
+        assert tl.active_chat_window == "detached_handle"
+    assert tl.active_chat_window is None
+    assert com_calls == ["init", "uninit"]
+
+    # Capture & restore clipboard text, foreground HWND, and cursor pos
+    restored: dict[str, object] = {}
+    orig_buf = ctypes.create_unicode_buffer("用户原本复制的代码")
+    orig_addr = ctypes.addressof(orig_buf)
+    write_buf = ctypes.create_string_buffer(256)
+    write_addr = ctypes.addressof(write_buf)
+
+    class _FakeK32:
+        def GlobalAlloc(self, _flags, _size):
+            return 0x0000010000001234
+
+        def GlobalLock(self, h):
+            return orig_addr if h == 0x99 else write_addr
+
+        def GlobalUnlock(self, _h):
+            return 1
+
+        def GlobalFree(self, _h):
+            return None
+
+        def GetTickCount(self):
+            return 5000
+
+    class _FakeU32:
+        def GetForegroundWindow(self):
+            return 7777
+
+        def IsWindow(self, hwnd):
+            return 1 if hwnd == 7777 else 0
+
+        def SetForegroundWindow(self, hwnd):
+            restored["fg"] = hwnd
+            return 1
+
+        def GetCursorPos(self, pt_ptr):
+            pt = ctypes.cast(pt_ptr, ctypes.POINTER(ctypes.c_long))
+            pt[0] = 321
+            pt[1] = 654
+            return 1
+
+        def SetCursorPos(self, x, y):
+            restored["cursor"] = (x, y)
+            return 1
+
+        def IsClipboardFormatAvailable(self, fmt):
+            return 1 if fmt == 13 else 0
+
+        def OpenClipboard(self, _hwnd):
+            return 1
+
+        def EmptyClipboard(self):
+            return 1
+
+        def GetClipboardData(self, fmt):
+            return 0x99 if fmt == 13 else 0
+
+        def SetClipboardData(self, fmt, h):
+            restored["clip_fmt"] = fmt
+            return h
+
+        def CloseClipboard(self):
+            return 1
+
+        def GetLastInputInfo(self, lii_ptr):
+            raw = ctypes.cast(lii_ptr, ctypes.POINTER(ctypes.c_uint32))
+            raw[1] = 3000  # 2000ms idle when GetTickCount() == 5000
+            return 1
+
+    backend = object.__new__(Win32UIABackend)
+    backend._user32 = _FakeU32()
+    backend._kernel32 = _FakeK32()
+    backend.restore_focus = True
+    backend.restore_clipboard = True
+    backend.idle_threshold_ms = 1200
+    backend.idle_wait_max_ms = 500
+    backend._thread_state = threading.local()
+
+    idle_ok, idle_ms = backend.wait_for_user_idle()
+    assert idle_ok is True and idle_ms == 2000
+
+    ctx = backend.capture_send_context()
+    assert ctx.prev_foreground_hwnd == 7777
+    assert ctx.prev_cursor_pos == (321, 654)
+    assert ctx.clipboard_had_text is True
+    assert ctx.clipboard_text == "用户原本复制的代码"
+
+    ctx.target_hwnd = 8888
+    ctx.cursor_moved = True
+    ctx.clipboard_modified = True
+    backend.restore_send_context(ctx)
+
+    assert restored["fg"] == 7777
+    assert restored["cursor"] == (321, 654)
+    assert restored["clip_fmt"] == 13
+    expected_bytes = "用户原本复制的代码".encode("utf-16-le")
+    assert write_buf.raw[: len(expected_bytes)].decode("utf-16-le") == "用户原本复制的代码"
+
+
+def test_boxed_ocr_parsing_prepare_endpoint_and_three_tier_routing() -> None:
+    from contextlib import contextmanager
+
+    # 1. Sidebar/composer geometry and boxed OCR matching
+    sidebar = _compute_session_sidebar_rect((100, 50, 1100, 750))
+    assert sidebar is not None
+    assert 140 <= sidebar[0] <= 180 and sidebar[2] <= 460
+    main_pt = _compute_main_input_click_point((100, 50, 1100, 750))
+    assert main_pt is not None
+    assert main_pt[0] > sidebar[2]  # strictly inside right chat pane
+
+    boxes = _parse_winrt_ocr_boxes(
+        "12|40|90|22|机器人测试2\n"
+        "12|95|88|22|机 器 人 测 试 (5)\n"
+        "10|150|110|24|独立窗口显示\n"
+    )
+    assert len(boxes) == 3
+    title_box = _find_ocr_box_matching_title(boxes, "机器人测试")
+    assert title_box is not None and title_box.top == 95
+    menu_box = _find_ocr_box_matching_popout_menu(boxes)
+    assert menu_box is not None and menu_box.top == 150
+
+    # 2. POST /prepare + 3-tier /send routing (detached_window -> main_window_direct -> main_window_search)
+    class _ThreeTierBackend(FakeDesktopBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.detached_windows: set[str] = set()
+            self.focused_main_composer = 0
+            self.prepared_calls: list[tuple[str, str]] = []
+            self.sessions_restored = 0
+
+        @contextmanager
+        def ui_session(self):
+            try:
+                yield SendContext()
+            finally:
+                self.sessions_restored += 1
+
+        def prepare_detached_chat(self, search_target: str, expected_title: str) -> dict[str, object]:
+            self.prepared_calls.append((search_target, expected_title))
+            if expected_title in self.detached_windows:
+                return {"prepared": True, "route": "already_detached", "detail": "already open"}
+            self.detached_windows.add(expected_title)
+            return {"prepared": True, "route": "detached_created", "detail": "auto popped out"}
+
+        def try_focus_detached_chat(self, expected_title: str) -> bool:
+            return expected_title in self.detached_windows
+
+        def verify_detached_chat_title_detail(self, expected_title: str) -> TitleVerifyResult:
+            ok = expected_title in self.detached_windows
+            return TitleVerifyResult(verified=ok, method="detached_window")
+
+        def focus_main_composer(self) -> None:
+            self.focused_main_composer += 1
+
+    b = _ThreeTierBackend()
+    b.active_title = "机器人测试"
+    with TestClient(create_sender_app(b, api_token="tok", require_expected_title=True)) as client:
+        # Unauthenticated /prepare rejected
+        assert client.post("/prepare", json={"targets": [{"target": "机器人测试"}]}).status_code == 401
+
+        # Tier 2 (main_window_direct): before /prepare, main window is ALREADY on 机器人测试 -> skips Ctrl+F!
+        r_direct = client.post(
+            "/send",
+            headers={"X-Sender-Token": "tok"},
+            json={"target": "机器人测试", "text": "主窗口直发", "expectedWindowTitle": "机器人测试"},
+        )
+        assert r_direct.status_code == 200
+        assert r_direct.json()["route"] == "main_window_direct"
+        assert b.opened_targets == []
+        assert b.focused_main_composer == 1
+
+        # Tier 3 (main_window_search): main window on another chat -> falls back to Ctrl+F search
+        b.active_title = "别的群"
+        orig_search = b.search_and_open_chat
+
+        def _search_switches(t: str) -> None:
+            orig_search(t)
+            b.active_title = t
+
+        b.search_and_open_chat = _search_switches  # type: ignore[method-assign]
+        r_search = client.post(
+            "/send",
+            headers={"X-Sender-Token": "tok"},
+            json={"target": "机器人测试", "text": "切群发送", "expectedWindowTitle": "机器人测试"},
+        )
+        assert r_search.status_code == 200
+        assert r_search.json()["route"] == "main_window_search"
+        assert b.opened_targets == ["机器人测试"]
+
+        # Automatic startup /prepare pops out detached window, then Tier 1 (detached_window) takes over
+        r_prep = client.post(
+            "/prepare",
+            headers={"X-Sender-Token": "tok"},
+            json={"targets": [{"target": "机器人测试", "expectedWindowTitle": "机器人测试"}]},
+        )
+        assert r_prep.status_code == 200
+        assert r_prep.json()["prepared"] is True
+        assert r_prep.json()["results"][0]["route"] == "detached_created"
+
+        r_det = client.post(
+            "/send",
+            headers={"X-Sender-Token": "tok"},
+            json={"target": "机器人测试", "text": "独立窗口发送", "expectedWindowTitle": "机器人测试"},
+        )
+        assert r_det.status_code == 200
+        assert r_det.json()["route"] == "detached_window"
+        assert b.opened_targets == ["机器人测试"]  # no additional Ctrl+F
+        assert b.sessions_restored == 4

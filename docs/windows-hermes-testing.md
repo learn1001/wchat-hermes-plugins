@@ -236,6 +236,11 @@ hermes gateway run
 
 ## 7. 群聊功能与安全护栏验收
 
+> **全自动低干扰模式（免手动操作 + 独立窗口优先）**：
+> - `Bridge Core` 启动后会自动调用 `windows_sender` 的 `POST /prepare`（默认开启 `WINDOWS_SENDER_AUTO_PREPARE=true`），自动定位 `config/sessions.yaml` 中允许发送（`allow_send: true`）的群，通过侧边栏定位 + 双击/右键「独立窗口显示」将其弹出为独立聊天窗口，并在完成后自动切回你原本的前景窗口。
+> - 后续发送按三级路由自动执行：**① 独立聊天窗口直发（免 `Ctrl+F`、免 OCR） → ② 主窗口当前已在该群时直接聚焦输入框发送（免 `Ctrl+F`） → ③ 仅当前会话不一致时才执行 `Ctrl+F` 搜索**；且每次发送前都会等待键鼠短暂停顿（`WINDOWS_SENDER_IDLE_THRESHOLD_MS=1200`）、发送后自动恢复原前景窗口焦点、鼠标位置和剪贴板文本。
+> - 可通过 `http://127.0.0.1:5034/health` 的 `detached_chat_windows` 查看已就绪的独立聊天窗口；若希望彻底禁用 `Ctrl+F` 回退，可设 `WINDOWS_SENDER_DETACHED_ONLY=true`。
+
 1. **普通群友闲聊（未 `@`）**：发 `中午吃什么？` → TypeSafe 门控判定拒绝，**静默不回复**。
 2. **未 `@` 但明确向 AI 求助**：发 `小赫，把刚才那个排查命令再发一遍` → TypeSafe 判定 `reply_required` 且分数达到阈值 → **携带最近 10 条群上下文触发 Hermes 回复**。
 3. **`@` 机器人（含动态群昵称与 `\u2005` 分隔符）**：直接 `@<本账号在该群的群昵称> 总结一下` → 短路快速放行，无需等待 TypeSafe → **必回复**，且读端收到回声后状态转为 `confirmed`。
