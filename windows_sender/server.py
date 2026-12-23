@@ -12,7 +12,13 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from windows_sender.backend import TitleVerifyResult, WindowsDesktopBackend
+from windows_sender.backend import (
+    DetachedFocusResult,
+    ForegroundFocusResult,
+    PrePasteGuardError,
+    TitleVerifyResult,
+    WindowsDesktopBackend,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -187,13 +193,37 @@ def create_sender_app(
                 session_fn = getattr(backend, "ui_session", None)
                 session_cm = session_fn() if callable(session_fn) else nullcontext()
                 route = "main_window_search"
+                pinned_hwnd = 0
+
+                def _call_with_optional_hwnd(fn: Any, *args: Any) -> Any:
+                    if pinned_hwnd:
+                        try:
+                            return fn(*args, expected_hwnd=pinned_hwnd)
+                        except TypeError:
+                            return fn(*args)
+                    return fn(*args)
 
                 with session_cm:
                     try:
+                        detached_detail_fn = getattr(backend, "try_focus_detached_chat_detail", None)
                         detached_fn = getattr(backend, "try_focus_detached_chat", None)
                         match_title = expected or req.target
                         used_detached = False
-                        if callable(detached_fn) and match_title:
+                        if callable(detached_detail_fn) and match_title:
+                            det_res: DetachedFocusResult = detached_detail_fn(match_title)
+                            if det_res.found and not det_res.focused:
+                                # Detached window exists but SetForegroundWindow/AttachThreadInput failed:
+                                # abort immediately with explicit foreground error; do NOT verify title or fallback.
+                                return 503, {
+                                    "executed": False,
+                                    "route": "detached_window",
+                                    "error_code": det_res.error_code or "WECHAT_FOREGROUND_FAILED",
+                                    "detail": det_res.detail or "Failed to bring detached WeChat window to foreground",
+                                }
+                            if det_res.focused:
+                                used_detached = True
+                                pinned_hwnd = int(det_res.hwnd or 0)
+                        elif callable(detached_fn) and match_title:
                             used_detached = bool(detached_fn(match_title))
 
                         if used_detached:
@@ -201,7 +231,7 @@ def create_sender_app(
                             if require_expected_title and expected:
                                 det_verify_fn = getattr(backend, "verify_detached_chat_title_detail", None)
                                 if callable(det_verify_fn):
-                                    vres: TitleVerifyResult = det_verify_fn(expected)
+                                    vres: TitleVerifyResult = _call_with_optional_hwnd(det_verify_fn, expected)
                                     if not vres.verified:
                                         return 422, {
                                             "executed": False,
@@ -209,6 +239,21 @@ def create_sender_app(
                                             "error_code": vres.error_code or "WINDOW_TITLE_MISMATCH",
                                             "detail": vres.detail or f"Detached WeChat window title did not match {expected!r}",
                                         }
+                                    if vres.hwnd and not pinned_hwnd:
+                                        pinned_hwnd = int(vres.hwnd)
+                            focus_det_composer_fn = getattr(backend, "focus_detached_composer", None)
+                            if callable(focus_det_composer_fn):
+                                composer_ok = bool(_call_with_optional_hwnd(focus_det_composer_fn))
+                                if not composer_ok:
+                                    return 422, {
+                                        "executed": False,
+                                        "route": route,
+                                        "error_code": "WECHAT_NOT_FOREGROUND",
+                                        "detail": (
+                                            f"Detached WeChat window HWND={pinned_hwnd} lost foreground focus "
+                                            "while focusing composer; aborted before paste"
+                                        ),
+                                    }
                         else:
                             if detached_only:
                                 return 422, {
@@ -220,7 +265,18 @@ def create_sender_app(
                                         "open the target chat in a pop-out window (or disable WINDOWS_SENDER_DETACHED_ONLY)"
                                     ),
                                 }
-                            if not backend.focus_wechat():
+                            focus_detail_fn = getattr(backend, "focus_wechat_detail", None)
+                            if callable(focus_detail_fn):
+                                fg_res: ForegroundFocusResult = focus_detail_fn()
+                                if not fg_res.ok:
+                                    return 503, {
+                                        "executed": False,
+                                        "route": route,
+                                        "error_code": fg_res.error_code or "WECHAT_FOREGROUND_FAILED",
+                                        "detail": fg_res.detail or "Failed to bring WeChat main window to foreground",
+                                    }
+                                pinned_hwnd = int(fg_res.hwnd or 0)
+                            elif not backend.focus_wechat():
                                 return 503, {
                                     "executed": False,
                                     "route": route,
@@ -234,7 +290,18 @@ def create_sender_app(
                             if callable(focus_main_fn) and expected:
                                 detail_fn = getattr(backend, "verify_active_chat_title_detail", None)
                                 if callable(detail_fn):
-                                    pre_vres: TitleVerifyResult = detail_fn(expected)
+                                    pre_vres: TitleVerifyResult = _call_with_optional_hwnd(detail_fn, expected)
+                                    if pre_vres.error_code in {
+                                        "WECHAT_NOT_FOREGROUND",
+                                        "WECHAT_WINDOW_MINIMIZED",
+                                        "WINDOW_HANDLE_MISMATCH",
+                                    }:
+                                        return 422, {
+                                            "executed": False,
+                                            "route": route,
+                                            "error_code": pre_vres.error_code,
+                                            "detail": pre_vres.detail or "WeChat window is not in foreground",
+                                        }
                                     already_on_target = bool(pre_vres.verified)
                                 elif backend.verify_active_chat_title(expected):
                                     already_on_target = True
@@ -243,12 +310,12 @@ def create_sender_app(
                                 route = "main_window_direct"
                                 focus_main_fn()
                             else:
-                                # Tier 3: Ctrl+F search + strict header verification
+                                # Tier 3: Ctrl+F search + strict header verification on the exact same pinned HWND
                                 backend.search_and_open_chat(req.target)
                                 if require_expected_title and expected:
                                     detail_fn = getattr(backend, "verify_active_chat_title_detail", None)
                                     if callable(detail_fn):
-                                        vres = detail_fn(expected)
+                                        vres = _call_with_optional_hwnd(detail_fn, expected)
                                         if not vres.verified:
                                             return 422, {
                                                 "executed": False,
@@ -271,7 +338,14 @@ def create_sender_app(
                             "detail": str(exc)[:240],
                         }
                     try:
-                        backend.paste_and_send_text(req.text)
+                        _call_with_optional_hwnd(backend.paste_and_send_text, req.text)
+                    except PrePasteGuardError as guard_exc:
+                        return 422, {
+                            "executed": False,
+                            "route": route,
+                            "error_code": guard_exc.error_code,
+                            "detail": guard_exc.detail[:240],
+                        }
                     except Exception as exc:
                         return 500, {
                             "executed": None,

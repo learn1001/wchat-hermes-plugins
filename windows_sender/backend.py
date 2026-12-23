@@ -24,7 +24,13 @@ logger = logging.getLogger(__name__)
 _S_OK = 0
 _S_FALSE = 1
 _RPC_E_CHANGED_MODE = 0x80010106
+_SW_SHOW = 5
 _SW_RESTORE = 9
+_HWND_TOPMOST = ctypes.c_void_p(-1)
+_HWND_NOTOPMOST = ctypes.c_void_p(-2)
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_SHOWWINDOW = 0x0040
 _PW_RENDERFULLCONTENT = 0x00000002
 _SRCCOPY = 0x00CC0020
 _DIB_RGB_COLORS = 0
@@ -56,6 +62,41 @@ class TitleVerifyResult:
     error_code: Optional[str] = None
     detail: str = ""
     observed_titles: tuple[str, ...] = ()
+    hwnd: int = 0
+
+
+@dataclass(frozen=True)
+class ForegroundFocusResult:
+    """Structured result of bringing a target HWND to the Windows foreground."""
+
+    ok: bool
+    hwnd: int = 0
+    actual_foreground_hwnd: int = 0
+    attach_attempted: bool = False
+    attach_succeeded: bool = False
+    error_code: Optional[str] = None
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class DetachedFocusResult:
+    """Structured result of locating and foreground-activating a detached WeChat chat window."""
+
+    found: bool
+    focused: bool
+    hwnd: int = 0
+    actual_foreground_hwnd: int = 0
+    error_code: Optional[str] = None
+    detail: str = ""
+
+
+class PrePasteGuardError(RuntimeError):
+    """Raised before Ctrl+V/Enter executes when HWND or foreground ownership is lost."""
+
+    def __init__(self, error_code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.error_code = error_code
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -391,6 +432,7 @@ def _configure_win32_prototypes(user32: Any, kernel32: Any, gdi32: Any = None) -
     _sig(kernel32, "GlobalUnlock", [c_void_p], c_int)
     _sig(kernel32, "GlobalFree", [c_void_p], c_void_p)
     _sig(kernel32, "GetTickCount", [], c_uint)
+    _sig(kernel32, "GetCurrentThreadId", [], c_uint)
     _sig(kernel32, "OpenProcess", [c_uint, c_int, c_uint], c_void_p)
     _sig(kernel32, "CloseHandle", [c_void_p], c_int)
     _sig(kernel32, "QueryFullProcessImageNameW", [c_void_p, c_uint, ctypes.c_wchar_p, ctypes.POINTER(c_uint)], c_int)
@@ -408,6 +450,13 @@ def _configure_win32_prototypes(user32: Any, kernel32: Any, gdi32: Any = None) -
     _sig(user32, "GetUserObjectInformationW", [c_void_p, c_int, c_void_p, c_uint, ctypes.POINTER(c_uint)], c_int)
     _sig(user32, "GetForegroundWindow", [], c_void_p)
     _sig(user32, "SetForegroundWindow", [c_void_p], c_int)
+    _sig(user32, "BringWindowToTop", [c_void_p], c_int)
+    _sig(user32, "SetActiveWindow", [c_void_p], c_void_p)
+    _sig(user32, "SetFocus", [c_void_p], c_void_p)
+    _sig(user32, "AttachThreadInput", [c_uint, c_uint, c_int], c_int)
+    _sig(user32, "SetWindowPos", [c_void_p, c_void_p, c_int, c_int, c_int, c_int, c_uint], c_int)
+    _sig(user32, "GetWindowTextLengthW", [c_void_p], c_int)
+    _sig(user32, "GetWindowTextW", [c_void_p, ctypes.c_wchar_p, c_int], c_int)
     _sig(user32, "IsWindow", [c_void_p], c_int)
     _sig(user32, "IsIconic", [c_void_p], c_int)
     _sig(user32, "IsWindowVisible", [c_void_p], c_int)
@@ -855,7 +904,7 @@ def _com_thread_scope(ole32: Any, thread_local: Optional[threading.local] = None
             thread_local.com_depth = 0
         if should_uninit:
             if thread_local is not None:
-                for attr in ("cached_window", "active_chat_window", "active_chat_detached"):
+                for attr in ("cached_window", "active_chat_window", "active_chat_hwnd", "active_chat_detached"):
                     if hasattr(thread_local, attr):
                         setattr(thread_local, attr, None)
             ole32.CoUninitialize()
@@ -984,11 +1033,206 @@ class Win32UIABackend:
         self._thread_state.cached_window = win
 
     def _get_active_chat_window(self) -> Any:
-        return getattr(self._thread_state, "active_chat_window", None)
+        ts = getattr(self, "_thread_state", None)
+        return getattr(ts, "active_chat_window", None) if ts is not None else None
 
-    def _set_active_chat_window(self, win: Any, *, detached: bool = False) -> None:
+    def _get_active_chat_hwnd(self) -> int:
+        ts = getattr(self, "_thread_state", None)
+        return int(getattr(ts, "active_chat_hwnd", 0) or 0) if ts is not None else 0
+
+    def _set_active_chat_window(self, win: Any, *, detached: bool = False, hwnd: Optional[int] = None) -> None:
         self._thread_state.active_chat_window = win
         self._thread_state.active_chat_detached = bool(detached)
+        resolved_hwnd = self._window_hwnd(win) if (hwnd is None and win is not None) else int(hwnd or 0)
+        self._thread_state.active_chat_hwnd = resolved_hwnd
+
+    def _get_window_title_text(self, hwnd: int, win: Any = None) -> str:
+        """Read live window title from Win32 HWND first, falling back to UIA Name."""
+        if hwnd and hasattr(self._user32, "GetWindowTextLengthW") and hasattr(self._user32, "GetWindowTextW"):
+            try:
+                length = int(self._user32.GetWindowTextLengthW(hwnd) or 0)
+                if length > 0:
+                    buf = ctypes.create_unicode_buffer(length + 2)
+                    copied = int(self._user32.GetWindowTextW(hwnd, buf, length + 2) or 0)
+                    if copied > 0 and buf.value.strip():
+                        return buf.value.strip()
+            except Exception:
+                pass
+        return (getattr(win, "Name", "") or "").strip() if win is not None else ""
+
+    def _is_window_foreground_ready(self, hwnd: int) -> tuple[bool, int, str]:
+        """Verify ``hwnd`` is a live, visible, non-minimized foreground window."""
+        if not hwnd:
+            return False, 0, "WECHAT_WINDOW_NOT_FOUND"
+        if hasattr(self._user32, "IsWindow") and not self._user32.IsWindow(hwnd):
+            return False, 0, "WECHAT_WINDOW_NOT_FOUND"
+        if not self._user32.IsWindowVisible(hwnd) or self._user32.IsIconic(hwnd):
+            return False, int(self._user32.GetForegroundWindow() or 0), "WECHAT_WINDOW_MINIMIZED"
+        fg_hwnd = int(self._user32.GetForegroundWindow() or 0)
+        if fg_hwnd != hwnd:
+            return False, fg_hwnd, "WECHAT_NOT_FOREGROUND"
+        return True, fg_hwnd, ""
+
+    def _bring_hwnd_to_foreground(
+        self,
+        hwnd: int,
+        win: Any = None,
+        *,
+        poll_attempts: int = 6,
+        poll_sleep_s: float = 0.04,
+    ) -> ForegroundFocusResult:
+        """Explicitly restore and activate ``hwnd`` into the foreground, using AttachThreadInput when needed.
+
+        Returns ``ok=True`` ONLY after verifying ``GetForegroundWindow() == hwnd`` and visible/non-iconic.
+        """
+        if not hwnd:
+            return ForegroundFocusResult(
+                ok=False,
+                hwnd=0,
+                error_code="WECHAT_WINDOW_NOT_FOUND",
+                detail="Target WeChat window has no valid HWND",
+            )
+        if hasattr(self._user32, "IsWindow") and not self._user32.IsWindow(hwnd):
+            return ForegroundFocusResult(
+                ok=False,
+                hwnd=hwnd,
+                error_code="WECHAT_WINDOW_NOT_FOUND",
+                detail=f"Target WeChat HWND {hwnd} is no longer a valid window",
+            )
+
+        if self._user32.IsIconic(hwnd):
+            self._user32.ShowWindow(hwnd, _SW_RESTORE)
+            time.sleep(0.10)
+        elif not self._user32.IsWindowVisible(hwnd):
+            self._user32.ShowWindow(hwnd, _SW_SHOW)
+            time.sleep(0.08)
+
+        ready, actual_fg, _code = self._is_window_foreground_ready(hwnd)
+        if ready:
+            return ForegroundFocusResult(ok=True, hwnd=hwnd, actual_foreground_hwnd=actual_fg, detail="Already foreground")
+
+        def _poll_until_foreground(attempts: int) -> tuple[bool, int, str]:
+            last_fg = int(self._user32.GetForegroundWindow() or 0)
+            last_code = "WECHAT_FOREGROUND_FAILED"
+            for idx in range(max(1, attempts)):
+                ok_now, last_fg, code_now = self._is_window_foreground_ready(hwnd)
+                if ok_now:
+                    return True, last_fg, ""
+                last_code = code_now or last_code
+                if idx + 1 < attempts and poll_sleep_s > 0:
+                    time.sleep(poll_sleep_s)
+            return False, last_fg, last_code
+
+        # Attempt 1: standard BringWindowToTop + SetForegroundWindow (+ UIA SetActive)
+        if hasattr(self._user32, "BringWindowToTop"):
+            try:
+                self._user32.BringWindowToTop(hwnd)
+            except Exception:
+                pass
+        sfg_ok = bool(self._user32.SetForegroundWindow(hwnd))
+        if win is not None:
+            try:
+                win.SetActive()
+            except Exception:
+                pass
+        ok_now, actual_fg, last_code = _poll_until_foreground(2)
+        if ok_now:
+            return ForegroundFocusResult(
+                ok=True,
+                hwnd=hwnd,
+                actual_foreground_hwnd=actual_fg,
+                detail="Activated foreground via SetForegroundWindow",
+            )
+
+        # Attempt 2: AttachThreadInput handoff to overcome Windows background-process foreground lock
+        attach_attempted = False
+        attach_succeeded = False
+        attach_failures: list[str] = []
+        if hasattr(self._user32, "AttachThreadInput") and hasattr(self._kernel32, "GetCurrentThreadId"):
+            cur_tid = int(self._kernel32.GetCurrentThreadId() or 0)
+            fg_hwnd_before = int(self._user32.GetForegroundWindow() or 0)
+            fg_tid = int(self._user32.GetWindowThreadProcessId(fg_hwnd_before, None) or 0) if fg_hwnd_before else 0
+            target_tid = int(self._user32.GetWindowThreadProcessId(hwnd, None) or 0)
+            pairs_to_attach: list[tuple[int, int]] = []
+            if cur_tid and fg_tid and fg_tid != cur_tid:
+                pairs_to_attach.append((cur_tid, fg_tid))
+            if cur_tid and target_tid and target_tid != cur_tid and target_tid != fg_tid:
+                pairs_to_attach.append((cur_tid, target_tid))
+
+            attached_pairs: list[tuple[int, int]] = []
+            try:
+                for t1, t2 in pairs_to_attach:
+                    attach_attempted = True
+                    if self._user32.AttachThreadInput(t1, t2, 1):
+                        attached_pairs.append((t1, t2))
+                        attach_succeeded = True
+                    else:
+                        attach_failures.append(f"({t1}->{t2})")
+
+                self._user32.ShowWindow(hwnd, _SW_RESTORE if self._user32.IsIconic(hwnd) else _SW_SHOW)
+                if hasattr(self._user32, "BringWindowToTop"):
+                    self._user32.BringWindowToTop(hwnd)
+                sfg_ok = bool(self._user32.SetForegroundWindow(hwnd)) or sfg_ok
+                if hasattr(self._user32, "SetActiveWindow"):
+                    self._user32.SetActiveWindow(hwnd)
+                if hasattr(self._user32, "SetFocus"):
+                    self._user32.SetFocus(hwnd)
+            finally:
+                for t1, t2 in reversed(attached_pairs):
+                    try:
+                        self._user32.AttachThreadInput(t1, t2, 0)
+                    except Exception:
+                        pass
+
+            ok_now, actual_fg, last_code = _poll_until_foreground(poll_attempts)
+            if ok_now:
+                return ForegroundFocusResult(
+                    ok=True,
+                    hwnd=hwnd,
+                    actual_foreground_hwnd=actual_fg,
+                    attach_attempted=attach_attempted,
+                    attach_succeeded=attach_succeeded,
+                    detail="Activated foreground via AttachThreadInput + SetForegroundWindow",
+                )
+
+        # Attempt 3: temporary TOPMOST -> NOTOPMOST z-order nudge + SetForegroundWindow
+        if hasattr(self._user32, "SetWindowPos"):
+            try:
+                flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_SHOWWINDOW
+                self._user32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, flags)
+                self._user32.SetWindowPos(hwnd, _HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+                sfg_ok = bool(self._user32.SetForegroundWindow(hwnd)) or sfg_ok
+            except Exception:
+                pass
+            ok_now, actual_fg, last_code = _poll_until_foreground(2)
+            if ok_now:
+                return ForegroundFocusResult(
+                    ok=True,
+                    hwnd=hwnd,
+                    actual_foreground_hwnd=actual_fg,
+                    attach_attempted=attach_attempted,
+                    attach_succeeded=attach_succeeded,
+                    detail="Activated foreground via SetWindowPos + SetForegroundWindow",
+                )
+
+        err_code = "WECHAT_WINDOW_MINIMIZED" if last_code == "WECHAT_WINDOW_MINIMIZED" else "WECHAT_FOREGROUND_FAILED"
+        attach_info = (
+            f"attach_failed={','.join(attach_failures)}"
+            if attach_failures
+            else f"attach_attempted={attach_attempted}, attach_succeeded={attach_succeeded}"
+        )
+        return ForegroundFocusResult(
+            ok=False,
+            hwnd=hwnd,
+            actual_foreground_hwnd=actual_fg,
+            attach_attempted=attach_attempted,
+            attach_succeeded=attach_succeeded,
+            error_code=err_code,
+            detail=(
+                f"SetForegroundWindow/AttachThreadInput failed to foreground WeChat HWND={hwnd} "
+                f"(actual_foreground_hwnd={actual_fg}, sfg_ok={sfg_ok}, {attach_info})"
+            ),
+        )
 
     def _get_active_send_context(self) -> Optional[SendContext]:
         ts = getattr(self, "_thread_state", None)
@@ -1116,7 +1360,7 @@ class Win32UIABackend:
         if self.restore_focus and ctx.prev_foreground_hwnd and ctx.prev_foreground_hwnd != ctx.target_hwnd:
             try:
                 if self._user32.IsWindow(ctx.prev_foreground_hwnd):
-                    self._user32.SetForegroundWindow(ctx.prev_foreground_hwnd)
+                    self._bring_hwnd_to_foreground(ctx.prev_foreground_hwnd, poll_attempts=1, poll_sleep_s=0.0)
             except Exception:
                 pass
 
@@ -1180,8 +1424,16 @@ class Win32UIABackend:
             get_process_name=self._get_process_image_name,
         )
 
-    def _focus_detached_composer(self, win: Any) -> None:
-        """Ensure keyboard focus sits inside the detached chat window's text input box."""
+    def _focus_detached_composer(self, win: Any, *, expected_hwnd: int = 0) -> bool:
+        """Ensure keyboard focus sits inside the pinned detached chat window's text input box."""
+        hwnd = self._window_hwnd(win)
+        if expected_hwnd and hwnd != expected_hwnd:
+            return False
+        if hwnd:
+            ready, _fg, _code = self._is_window_foreground_ready(hwnd)
+            if not ready:
+                return False
+
         # Tier 1: accessible UIA EditControl / DocumentControl (WeChat 3.x)
         queue: list[tuple[Any, int]] = [(win, 0)]
         visited = 0
@@ -1207,32 +1459,42 @@ class Win32UIABackend:
             try:
                 best_edit.SetFocus()
                 time.sleep(0.05)
-                return
+                if hwnd:
+                    return self._is_window_foreground_ready(hwnd)[0]
+                return True
             except Exception:
                 pass
 
         # Tier 2: WeChat 4.2 opaque Qt detached window — click safely inside bottom composer area
         win_coords = _rect_coords(win)
         if win_coords is None:
-            return
+            return False
         pt = _compute_detached_input_click_point(win_coords)
         if pt is None:
-            return
-        hwnd = self._window_hwnd(win)
-        if hwnd and int(self._user32.GetForegroundWindow() or 0) != hwnd:
-            return
-        ctx = self._get_active_send_context()
-        if ctx is not None:
-            ctx.cursor_moved = True
-        self._user32.SetCursorPos(pt[0], pt[1])
-        time.sleep(0.03)
-        self._user32.mouse_event(_MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-        self._user32.mouse_event(_MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            return False
+        if hwnd and not self._is_window_foreground_ready(hwnd)[0]:
+            return False
+        self._mouse_left_click(pt[0], pt[1])
         time.sleep(0.08)
+        if hwnd:
+            return self._is_window_foreground_ready(hwnd)[0]
+        return True
 
     @_with_com_thread
-    def try_focus_detached_chat(self, expected_title: str) -> bool:
-        """Locate and activate a WeChat-owned detached (pop-out) chat window matching ``expected_title``."""
+    def focus_detached_composer(self, *, expected_hwnd: int = 0) -> bool:
+        """Focus the pinned detached chat window's composer AFTER title verification succeeds."""
+        win = self._get_active_chat_window()
+        pinned_hwnd = self._get_active_chat_hwnd()
+        if win is None:
+            return False
+        target_hwnd = expected_hwnd or pinned_hwnd or self._window_hwnd(win)
+        if expected_hwnd and pinned_hwnd and pinned_hwnd != expected_hwnd:
+            return False
+        return self._focus_detached_composer(win, expected_hwnd=target_hwnd)
+
+    @_with_com_thread
+    def try_focus_detached_chat_detail(self, expected_title: str) -> DetachedFocusResult:
+        """Locate a detached WeChat window, explicitly restore it to foreground, and verify foreground ownership."""
         root = self._auto.GetRootControl()
         main_win = self._get_cached_window() or self._find_wechat_window()
         exclude_hwnds = {self._window_hwnd(main_win)} if main_win is not None and self._window_hwnd(main_win) else set()
@@ -1244,35 +1506,61 @@ class Win32UIABackend:
             exclude_hwnds=exclude_hwnds,
         )
         if win is None:
-            self._set_active_chat_window(None, detached=False)
-            return False
-        try:
-            hwnd = self._window_hwnd(win)
-            if hwnd and self._user32.IsIconic(hwnd):
-                self._user32.ShowWindow(hwnd, _SW_RESTORE)
-                time.sleep(0.12)
-            win.SetActive()
-            win.SetTopmost(False)
-            time.sleep(0.12)
-            if hwnd and (not self._user32.IsWindowVisible(hwnd) or self._user32.IsIconic(hwnd)):
-                return False
-            if hwnd and int(self._user32.GetForegroundWindow() or 0) != hwnd:
-                self._user32.SetForegroundWindow(hwnd)
-                time.sleep(0.08)
-            ctx = self._get_active_send_context()
-            if ctx is not None and hwnd:
-                ctx.target_hwnd = hwnd
-            self._set_active_chat_window(win, detached=True)
-            self._focus_detached_composer(win)
-            return True
-        except Exception:
-            self._set_active_chat_window(None, detached=False)
-            return False
+            self._set_active_chat_window(None, detached=False, hwnd=0)
+            return DetachedFocusResult(found=False, focused=False)
+
+        hwnd = self._window_hwnd(win)
+        if not hwnd:
+            self._set_active_chat_window(None, detached=False, hwnd=0)
+            return DetachedFocusResult(
+                found=True,
+                focused=False,
+                error_code="WECHAT_FOREGROUND_FAILED",
+                detail=f"Detached WeChat window for {expected_title!r} has no valid HWND",
+            )
+
+        fg_res = self._bring_hwnd_to_foreground(hwnd, win)
+        if not fg_res.ok:
+            self._set_active_chat_window(None, detached=False, hwnd=0)
+            return DetachedFocusResult(
+                found=True,
+                focused=False,
+                hwnd=hwnd,
+                actual_foreground_hwnd=fg_res.actual_foreground_hwnd,
+                error_code=fg_res.error_code or "WECHAT_FOREGROUND_FAILED",
+                detail=fg_res.detail,
+            )
+
+        ctx = self._get_active_send_context()
+        if ctx is not None:
+            ctx.target_hwnd = hwnd
+        self._set_active_chat_window(win, detached=True, hwnd=hwnd)
+        return DetachedFocusResult(
+            found=True,
+            focused=True,
+            hwnd=hwnd,
+            actual_foreground_hwnd=fg_res.actual_foreground_hwnd,
+            detail=fg_res.detail,
+        )
 
     @_with_com_thread
-    def verify_detached_chat_title_detail(self, expected_title: str) -> TitleVerifyResult:
-        """Verify the active detached WeChat window is still foreground and matches ``expected_title``."""
+    def try_focus_detached_chat(self, expected_title: str) -> bool:
+        """Locate and foreground-activate a detached WeChat chat window (bool compatibility wrapper)."""
+        res = self.try_focus_detached_chat_detail(expected_title)
+        if not res.focused:
+            return False
+        return self.focus_detached_composer(expected_hwnd=res.hwnd)
+
+    @_with_com_thread
+    def verify_detached_chat_title_detail(
+        self,
+        expected_title: str,
+        *,
+        expected_hwnd: int = 0,
+    ) -> TitleVerifyResult:
+        """Verify pinned detached HWND is still foreground BEFORE checking its title."""
         win = self._get_active_chat_window()
+        pinned_hwnd = self._get_active_chat_hwnd()
         if win is None:
             return TitleVerifyResult(
                 verified=False,
@@ -1280,30 +1568,37 @@ class Win32UIABackend:
                 error_code="DETACHED_WINDOW_NOT_FOUND",
                 detail=f"Detached WeChat chat window for {expected_title!r} not found",
             )
-        hwnd = self._window_hwnd(win)
+        hwnd = pinned_hwnd or self._window_hwnd(win)
+        if expected_hwnd and hwnd != expected_hwnd:
+            return TitleVerifyResult(
+                verified=False,
+                method="detached_window",
+                error_code="WINDOW_HANDLE_MISMATCH",
+                detail=f"Detached window HWND changed ({hwnd} != {expected_hwnd}); refusing title check",
+                hwnd=hwnd,
+            )
         if hwnd:
-            if not self._user32.IsWindowVisible(hwnd) or self._user32.IsIconic(hwnd):
+            ready, fg_hwnd, err_code = self._is_window_foreground_ready(hwnd)
+            if not ready:
                 return TitleVerifyResult(
                     verified=False,
                     method="detached_window",
-                    error_code="WECHAT_WINDOW_MINIMIZED",
-                    detail="Detached WeChat chat window is minimized or hidden",
+                    error_code=err_code,
+                    detail=(
+                        f"Detached WeChat window HWND={hwnd} is not foreground "
+                        f"(actual_foreground_hwnd={fg_hwnd}); aborting before title verification"
+                    ),
+                    hwnd=hwnd,
                 )
-            fg_hwnd = int(self._user32.GetForegroundWindow() or 0)
-            if fg_hwnd and fg_hwnd != hwnd:
-                return TitleVerifyResult(
-                    verified=False,
-                    method="detached_window",
-                    error_code="WECHAT_NOT_FOREGROUND",
-                    detail="Detached WeChat chat window lost foreground focus before verification",
-                )
-        name = (getattr(win, "Name", "") or "").strip()
+
+        name = self._get_window_title_text(hwnd, win)
         if _matches_chat_header_title(name, expected_title):
             return TitleVerifyResult(
                 verified=True,
                 method="detached_window",
-                detail=f"Matched WeChat detached chat window title {name!r}",
+                detail=f"Matched WeChat detached chat window title {name!r} (hwnd={hwnd})",
                 observed_titles=(name,),
+                hwnd=hwnd,
             )
         return TitleVerifyResult(
             verified=False,
@@ -1311,6 +1606,7 @@ class Win32UIABackend:
             error_code="WINDOW_TITLE_MISMATCH",
             detail=f"Detached WeChat window title {name!r} did not match {expected_title!r}",
             observed_titles=(name,) if name else (),
+            hwnd=hwnd,
         )
 
     def _capture_wechat_header_png(self, win: Any, header_rect: tuple[int, int, int, int]) -> Optional[bytes]:
@@ -1736,35 +2032,48 @@ class Win32UIABackend:
         )
 
     @_with_com_thread
-    def focus_wechat(self) -> bool:
-        self._set_active_chat_window(None, detached=False)
+    def focus_wechat_detail(self) -> ForegroundFocusResult:
+        self._set_active_chat_window(None, detached=False, hwnd=0)
         win = self._get_cached_window() or self._find_wechat_window()
         if win is None:
-            return False
+            return ForegroundFocusResult(
+                ok=False,
+                hwnd=0,
+                error_code="WECHAT_WINDOW_NOT_FOUND",
+                detail="WeChat main window not found",
+            )
         self._set_cached_window(win)
-        try:
-            hwnd = self._window_hwnd(win)
-            if hwnd and self._user32.IsIconic(hwnd):
-                self._user32.ShowWindow(hwnd, _SW_RESTORE)
-                time.sleep(0.15)
-            win.SetActive()
-            win.SetTopmost(False)
-            time.sleep(0.15)
-            if hwnd and (not self._user32.IsWindowVisible(hwnd) or self._user32.IsIconic(hwnd)):
-                return False
-            ctx = self._get_active_send_context()
-            if ctx is not None and hwnd:
-                ctx.target_hwnd = hwnd
-            self._set_active_chat_window(win, detached=False)
-            return True
-        except Exception:
-            return False
+        hwnd = self._window_hwnd(win)
+        if not hwnd:
+            return ForegroundFocusResult(
+                ok=False,
+                hwnd=0,
+                error_code="WECHAT_FOREGROUND_FAILED",
+                detail="WeChat main window has no valid HWND",
+            )
+        fg_res = self._bring_hwnd_to_foreground(hwnd, win)
+        if not fg_res.ok:
+            return fg_res
+        ctx = self._get_active_send_context()
+        if ctx is not None:
+            ctx.target_hwnd = hwnd
+        self._set_active_chat_window(win, detached=False, hwnd=hwnd)
+        return fg_res
+
+    @_with_com_thread
+    def focus_wechat(self) -> bool:
+        return self.focus_wechat_detail().ok
 
     @_with_com_thread
     def search_and_open_chat(self, search_target: str) -> None:
         win = self._get_cached_window() or self._find_wechat_window()
         if win is None:
             raise RuntimeError("WeChat window not found")
+        hwnd = self._window_hwnd(win)
+        if hwnd:
+            ready, fg_hwnd, err_code = self._is_window_foreground_ready(hwnd)
+            if not ready:
+                raise RuntimeError(f"{err_code}: main window HWND={hwnd} not foreground (actual={fg_hwnd})")
         win.SendKeys("{Ctrl}f")
         time.sleep(self.search_delay_s)
         win.SendKeys("{Ctrl}a{Back}")
@@ -1776,7 +2085,12 @@ class Win32UIABackend:
         time.sleep(self.search_delay_s + 0.15)
 
     @_with_com_thread
-    def verify_active_chat_title_detail(self, expected_title: str) -> TitleVerifyResult:
+    def verify_active_chat_title_detail(
+        self,
+        expected_title: str,
+        *,
+        expected_hwnd: int = 0,
+    ) -> TitleVerifyResult:
         win = self._get_cached_window() or self._find_wechat_window()
         if win is None:
             return TitleVerifyResult(
@@ -1786,27 +2100,37 @@ class Win32UIABackend:
                 detail="WeChat window disappeared before title verification",
             )
         hwnd = self._window_hwnd(win)
+        if expected_hwnd and hwnd != expected_hwnd:
+            return TitleVerifyResult(
+                verified=False,
+                method="none",
+                error_code="WINDOW_HANDLE_MISMATCH",
+                detail=f"Main WeChat window HWND changed ({hwnd} != {expected_hwnd}); aborting before title verification",
+                hwnd=hwnd,
+            )
         if hwnd:
-            if not self._user32.IsWindowVisible(hwnd) or self._user32.IsIconic(hwnd):
+            ready, fg_hwnd, err_code = self._is_window_foreground_ready(hwnd)
+            if not ready:
                 return TitleVerifyResult(
                     verified=False,
                     method="none",
-                    error_code="WECHAT_WINDOW_MINIMIZED",
-                    detail="WeChat window is minimized or hidden",
+                    error_code=err_code,
+                    detail=f"WeChat main window HWND={hwnd} is not foreground (actual_foreground_hwnd={fg_hwnd}); aborting before title verification",
+                    hwnd=hwnd,
                 )
-            fg_hwnd = int(self._user32.GetForegroundWindow() or 0)
-            if fg_hwnd and fg_hwnd != hwnd:
-                return TitleVerifyResult(
-                    verified=False,
-                    method="none",
-                    error_code="WECHAT_NOT_FOREGROUND",
-                    detail="WeChat window lost foreground focus before verification",
-                )
-        return _verify_title_with_uia_and_ocr(
+        res = _verify_title_with_uia_and_ocr(
             win,
             expected_title,
             capture_header_png=self._capture_wechat_header_png,
             ocr_png=self._header_ocr_fn,
+        )
+        return TitleVerifyResult(
+            verified=res.verified,
+            method=res.method,
+            error_code=res.error_code,
+            detail=res.detail,
+            observed_titles=res.observed_titles,
+            hwnd=hwnd,
         )
 
     @_with_com_thread
@@ -1814,16 +2138,32 @@ class Win32UIABackend:
         return self.verify_active_chat_title_detail(expected_title).verified
 
     @_with_com_thread
-    def paste_and_send_text(self, text: str) -> None:
+    def paste_and_send_text(self, text: str, *, expected_hwnd: int = 0) -> None:
         win = self._get_active_chat_window() or self._get_cached_window() or self._find_wechat_window()
         if win is None:
             raise RuntimeError("WeChat window not found")
-        hwnd = self._window_hwnd(win)
+        hwnd = self._get_active_chat_hwnd() or self._window_hwnd(win)
+        if expected_hwnd and hwnd != expected_hwnd:
+            raise PrePasteGuardError(
+                "WINDOW_HANDLE_MISMATCH",
+                f"Active WeChat HWND={hwnd} does not match verified HWND={expected_hwnd}; aborted before paste",
+            )
         if hwnd:
-            fg_hwnd = int(self._user32.GetForegroundWindow() or 0)
-            if fg_hwnd and fg_hwnd != hwnd:
-                raise RuntimeError("WeChat window lost foreground focus before paste")
+            ready, fg_hwnd, err_code = self._is_window_foreground_ready(hwnd)
+            if not ready:
+                raise PrePasteGuardError(
+                    err_code,
+                    f"WeChat window HWND={hwnd} lost foreground focus before paste (actual_foreground_hwnd={fg_hwnd})",
+                )
         self._set_clipboard_text(text)
+        # Re-verify foreground right after clipboard write before firing Ctrl+V / Enter
+        if hwnd:
+            ready, fg_hwnd, err_code = self._is_window_foreground_ready(hwnd)
+            if not ready:
+                raise PrePasteGuardError(
+                    err_code,
+                    f"WeChat window HWND={hwnd} lost foreground focus immediately before Ctrl+V (actual_foreground_hwnd={fg_hwnd})",
+                )
         win.SendKeys("{Ctrl}v")
         time.sleep(self.paste_delay_s)
         win.SendKeys("{Enter}")

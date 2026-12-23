@@ -8,7 +8,10 @@ from fastapi.testclient import TestClient
 
 from windows_sender.backend import (
     DesktopState,
+    DetachedFocusResult,
+    ForegroundFocusResult,
     OcrBox,
+    PrePasteGuardError,
     SendContext,
     TitleVerifyResult,
     Win32UIABackend,
@@ -642,15 +645,24 @@ def test_send_context_captures_and_restores_clipboard_focus_cursor_and_nested_co
         def GetTickCount(self):
             return 5000
 
+    fg_now = {"hwnd": 7777}
+
     class _FakeU32:
         def GetForegroundWindow(self):
-            return 7777
+            return fg_now["hwnd"]
 
         def IsWindow(self, hwnd):
-            return 1 if hwnd == 7777 else 0
+            return 1 if hwnd in {7777, 8888} else 0
+
+        def IsIconic(self, _hwnd):
+            return 0
+
+        def IsWindowVisible(self, _hwnd):
+            return 1
 
         def SetForegroundWindow(self, hwnd):
             restored["fg"] = hwnd
+            fg_now["hwnd"] = hwnd
             return 1
 
         def GetCursorPos(self, pt_ptr):
@@ -706,6 +718,7 @@ def test_send_context_captures_and_restores_clipboard_focus_cursor_and_nested_co
     assert ctx.clipboard_text == "用户原本复制的代码"
 
     ctx.target_hwnd = 8888
+    fg_now["hwnd"] = 8888
     ctx.cursor_moved = True
     ctx.clipboard_modified = True
     backend.restore_send_context(ctx)
@@ -826,3 +839,247 @@ def test_boxed_ocr_parsing_prepare_endpoint_and_three_tier_routing() -> None:
         assert r_det.json()["route"] == "detached_window"
         assert b.opened_targets == ["机器人测试"]  # no additional Ctrl+F
         assert b.sessions_restored == 4
+
+
+def test_bring_hwnd_to_foreground_attach_thread_input_and_explicit_failure() -> None:
+    # 1. Initial SetForegroundWindow blocked by Windows foreground lock -> AttachThreadInput handoff succeeds and detaches cleanly
+    calls: list[tuple] = []
+    fg_state = {"hwnd": 1111, "attached": False}
+
+    class _FakeK32:
+        def GetCurrentThreadId(self):
+            return 9001
+
+    class _FakeU32:
+        def IsWindow(self, hwnd):
+            return 1 if hwnd in {1111, 2222} else 0
+
+        def IsIconic(self, hwnd):
+            return 0
+
+        def IsWindowVisible(self, hwnd):
+            return 1
+
+        def ShowWindow(self, hwnd, cmd):
+            calls.append(("ShowWindow", hwnd, cmd))
+            return 1
+
+        def GetForegroundWindow(self):
+            return fg_state["hwnd"]
+
+        def BringWindowToTop(self, hwnd):
+            calls.append(("BringWindowToTop", hwnd))
+            return 1
+
+        def SetForegroundWindow(self, hwnd):
+            calls.append(("SetForegroundWindow", hwnd, fg_state["attached"]))
+            if fg_state["attached"]:
+                fg_state["hwnd"] = hwnd
+                return 1
+            return 0  # blocked until AttachThreadInput is active
+
+        def SetActiveWindow(self, hwnd):
+            calls.append(("SetActiveWindow", hwnd))
+            return hwnd
+
+        def SetFocus(self, hwnd):
+            calls.append(("SetFocus", hwnd))
+            return hwnd
+
+        def GetWindowThreadProcessId(self, hwnd, _pid_ptr):
+            return {1111: 4001, 2222: 4002}.get(hwnd, 0)
+
+        def AttachThreadInput(self, t1, t2, attach):
+            calls.append(("AttachThreadInput", t1, t2, bool(attach)))
+            fg_state["attached"] = bool(attach)
+            return 1
+
+        def SetWindowPos(self, *args):
+            return 1
+
+    b = object.__new__(Win32UIABackend)
+    b._user32 = _FakeU32()
+    b._kernel32 = _FakeK32()
+    b._thread_state = threading.local()
+
+    res_ok = b._bring_hwnd_to_foreground(2222, poll_attempts=2, poll_sleep_s=0.0)
+    assert res_ok.ok is True
+    assert res_ok.hwnd == 2222
+    assert res_ok.actual_foreground_hwnd == 2222
+    assert res_ok.attach_attempted is True
+    assert res_ok.attach_succeeded is True
+    # Every AttachThreadInput(True) MUST have a matching AttachThreadInput(False) detach
+    attaches = [c for c in calls if c[0] == "AttachThreadInput" and c[3] is True]
+    detaches = [c for c in calls if c[0] == "AttachThreadInput" and c[3] is False]
+    assert len(attaches) == len(detaches) == 2
+
+    # 2. Both SetForegroundWindow and AttachThreadInput fail -> explicit WECHAT_FOREGROUND_FAILED
+    class _DeniedU32(_FakeU32):
+        def SetForegroundWindow(self, hwnd):
+            return 0
+
+        def AttachThreadInput(self, t1, t2, attach):
+            return 0
+
+    fg_state["hwnd"] = 1111
+    b._user32 = _DeniedU32()
+    res_fail = b._bring_hwnd_to_foreground(2222, poll_attempts=1, poll_sleep_s=0.0)
+    assert res_fail.ok is False
+    assert res_fail.error_code == "WECHAT_FOREGROUND_FAILED"
+    assert res_fail.actual_foreground_hwnd == 1111
+    assert "SetForegroundWindow/AttachThreadInput failed" in res_fail.detail
+    assert "attach_failed=" in res_fail.detail
+
+
+def test_detached_foreground_failure_aborts_before_title_verify_and_pins_hwnd() -> None:
+    from contextlib import contextmanager
+
+    # 1. Detached window found but foreground failed -> 503 WECHAT_FOREGROUND_FAILED, title verify NEVER called
+    class _DetachedFgFailBackend(FakeDesktopBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.title_verify_called = 0
+            self.composer_focus_called = 0
+
+        @contextmanager
+        def ui_session(self):
+            yield SendContext()
+
+        def try_focus_detached_chat_detail(self, expected_title: str) -> DetachedFocusResult:
+            return DetachedFocusResult(
+                found=True,
+                focused=False,
+                hwnd=5555,
+                actual_foreground_hwnd=1111,
+                error_code="WECHAT_FOREGROUND_FAILED",
+                detail="SetForegroundWindow/AttachThreadInput failed to foreground WeChat HWND=5555",
+            )
+
+        def verify_detached_chat_title_detail(self, expected_title: str, *, expected_hwnd: int = 0) -> TitleVerifyResult:
+            self.title_verify_called += 1
+            return TitleVerifyResult(verified=True, method="detached_window", hwnd=expected_hwnd)
+
+        def focus_detached_composer(self, *, expected_hwnd: int = 0) -> bool:
+            self.composer_focus_called += 1
+            return True
+
+    b_fail = _DetachedFgFailBackend()
+    with TestClient(create_sender_app(b_fail, require_expected_title=True)) as client:
+        r = client.post(
+            "/send",
+            json={"target": "机器人测试", "text": "不应发送", "expectedWindowTitle": "机器人测试"},
+        )
+        assert r.status_code == 503
+        body = r.json()
+        assert body["executed"] is False
+        assert body["route"] == "detached_window"
+        assert body["error_code"] == "WECHAT_FOREGROUND_FAILED"
+        assert "AttachThreadInput" in body["detail"]
+        assert b_fail.title_verify_called == 0
+        assert b_fail.composer_focus_called == 0
+        assert b_fail.opened_targets == []
+        assert b_fail.pasted_texts == []
+
+    # 2. Detached window keeps the EXACT SAME pinned HWND across focus -> title verify -> composer -> paste
+    class _PinnedHwndBackend(FakeDesktopBackend):
+        def __init__(self, *, lose_focus_before_paste: bool = False) -> None:
+            super().__init__()
+            self.lose_focus_before_paste = lose_focus_before_paste
+            self.trace: list[tuple[str, int]] = []
+
+        @contextmanager
+        def ui_session(self):
+            yield SendContext()
+
+        def try_focus_detached_chat_detail(self, expected_title: str) -> DetachedFocusResult:
+            self.trace.append(("focus", 8888))
+            return DetachedFocusResult(found=True, focused=True, hwnd=8888, actual_foreground_hwnd=8888)
+
+        def verify_detached_chat_title_detail(self, expected_title: str, *, expected_hwnd: int = 0) -> TitleVerifyResult:
+            self.trace.append(("verify", expected_hwnd))
+            return TitleVerifyResult(verified=True, method="detached_window", hwnd=expected_hwnd)
+
+        def focus_detached_composer(self, *, expected_hwnd: int = 0) -> bool:
+            self.trace.append(("composer", expected_hwnd))
+            return True
+
+        def paste_and_send_text(self, text: str, *, expected_hwnd: int = 0) -> None:
+            self.trace.append(("paste", expected_hwnd))
+            if self.lose_focus_before_paste:
+                raise PrePasteGuardError("WECHAT_NOT_FOREGROUND", "Lost foreground before Ctrl+V")
+            self.pasted_texts.append(text)
+
+    b_pin = _PinnedHwndBackend()
+    with TestClient(create_sender_app(b_pin, require_expected_title=True)) as client:
+        r_ok = client.post(
+            "/send",
+            json={"target": "机器人测试", "text": "上海明天晴 18-24°C", "expectedWindowTitle": "机器人测试"},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["route"] == "detached_window"
+        assert b_pin.trace == [("focus", 8888), ("verify", 8888), ("composer", 8888), ("paste", 8888)]
+        assert b_pin.pasted_texts == ["上海明天晴 18-24°C"]
+
+    # 3. PrePasteGuardError (focus lost right before Ctrl+V) returns 422 executed=False (NOT 500 UI_STATE_UNKNOWN)
+    b_lost = _PinnedHwndBackend(lose_focus_before_paste=True)
+    with TestClient(create_sender_app(b_lost, require_expected_title=True)) as client:
+        r_lost = client.post(
+            "/send",
+            json={"target": "机器人测试", "text": "焦点丢失", "expectedWindowTitle": "机器人测试"},
+        )
+        assert r_lost.status_code == 422
+        assert r_lost.json()["executed"] is False
+        assert r_lost.json()["error_code"] == "WECHAT_NOT_FOREGROUND"
+        assert b_lost.pasted_texts == []
+
+
+def test_verify_title_rejects_zero_or_mismatched_foreground_without_running_ocr() -> None:
+    ocr_called = 0
+
+    class _Win:
+        Name = "机器人测试"
+        NativeWindowHandle = 4444
+
+    class _U32ZeroFg:
+        def IsWindow(self, hwnd):
+            return 1
+
+        def IsWindowVisible(self, hwnd):
+            return 1
+
+        def IsIconic(self, hwnd):
+            return 0
+
+        def GetForegroundWindow(self):
+            return 0  # NULL foreground HWND must ALSO be rejected!
+
+    b = object.__new__(Win32UIABackend)
+    b._user32 = _U32ZeroFg()
+    b._thread_state = threading.local()
+    b._thread_state.active_chat_window = _Win()
+    b._thread_state.active_chat_hwnd = 4444
+    b._thread_state.cached_window = _Win()
+
+    def _boom_ocr(_png: bytes):
+        nonlocal ocr_called
+        ocr_called += 1
+        return ["机器人测试"]
+
+    b._header_ocr_fn = _boom_ocr
+
+    det_res = b.verify_detached_chat_title_detail("机器人测试", expected_hwnd=4444)
+    assert det_res.verified is False
+    assert det_res.error_code == "WECHAT_NOT_FOREGROUND"
+
+    main_res = b.verify_active_chat_title_detail("机器人测试", expected_hwnd=4444)
+    assert main_res.verified is False
+    assert main_res.error_code == "WECHAT_NOT_FOREGROUND"
+    assert ocr_called == 0  # Never invoked OCR once foreground check failed!
+
+    # Pinned HWND mismatch rejected before touching clipboard/SendKeys
+    b._thread_state.active_chat_hwnd = 9999
+    try:
+        b.paste_and_send_text("不应粘贴", expected_hwnd=4444)
+        raise AssertionError("Expected PrePasteGuardError on HWND mismatch")
+    except PrePasteGuardError as exc:
+        assert exc.error_code == "WINDOW_HANDLE_MISMATCH"
