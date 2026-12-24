@@ -168,18 +168,49 @@ def test_with_com_thread_decorator_on_backend_method() -> None:
     assert events == ["init", "work", "uninit"]
 
 
-def test_win_stack_ps1_avoids_powershell_automatic_args_param() -> None:
-    ps1 = Path(__file__).resolve().parents[2] / "scripts" / "win_stack.ps1"
-    content = ps1.read_text(encoding="utf-8")
-    assert "function Start-Bg([string]$Name, [string[]]$PythonArgs)" in content
-    assert "[string[]]$Args)" not in content
-    assert 'Start-Bg "bridge_core"' in content
-    assert "/v1/admin/discover-sessions" in content
-    assert "waiting_for_wechat" in content or "waiting automatically for WeChat" in content
-    assert "WeFlow" not in content
-    assert "weflow" not in content.lower()
-    assert "ChatlogExe" not in content
-    assert "ReadBackend" not in content
+def test_windows_control_scripts_separation_ascii_and_lifecycle_actions() -> None:
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    stack_ps1 = (scripts_dir / "win_stack.ps1").read_text(encoding="utf-8")
+    bridge_ps1 = (scripts_dir / "win_bridge.ps1").read_text(encoding="utf-8")
+    hermes_ps1 = (scripts_dir / "win_hermes.ps1").read_text(encoding="utf-8")
+    control_bat = (scripts_dir / "win_control.bat").read_text(encoding="utf-8")
+
+    # Pure ASCII ensures zero encoding breakage on Chinese/English Windows PowerShell 5.1 and cmd.exe
+    for name, text in [
+        ("win_stack.ps1", stack_ps1),
+        ("win_bridge.ps1", bridge_ps1),
+        ("win_hermes.ps1", hermes_ps1),
+        ("win_control.bat", control_bat),
+    ]:
+        assert text.isascii(), f"{name} must stay pure ASCII for Windows PowerShell 5.1 / cmd.exe safety"
+        assert "[string[]]$Args)" not in text
+        assert "weflow" not in text.lower()
+        assert "ChatlogExe" not in text
+        assert "ReadBackend" not in text
+
+    # Dedicated Bridge Core script
+    assert "function Start-Bg([string]$Name, [string[]]$PythonArgs)" in bridge_ps1
+    assert 'ValidateSet("start", "stop", "restart", "status")' in bridge_ps1
+    assert 'Start-Bg $ServiceName @("-m", "bridge_core")' in bridge_ps1
+    assert "waiting automatically for WeChat" in bridge_ps1
+    assert "Stop-ProcessTree" in bridge_ps1
+
+    # Dedicated Hermes Gateway script (keeps wchat bridge secrets isolated from Hermes profile)
+    assert 'ValidateSet("start", "stop", "restart", "status")' in hermes_ps1
+    assert "Read-DotEnvKeys" in hermes_ps1
+    assert "BRIDGE_API_TOKEN" not in hermes_ps1
+    assert '"gateway", "run"' in hermes_ps1
+    assert "Stop-ProcessTree" in hermes_ps1
+
+    # Orchestrator delegates to both scripts and supports start/stop/restart/status for all/bridge/hermes
+    assert 'ValidateSet("doctor", "start", "stop", "restart", "status", "discover-groups", "test-send", "install-hermes-plugin")' in stack_ps1
+    assert "win_bridge.ps1" in stack_ps1
+    assert "win_hermes.ps1" in stack_ps1
+    assert "/v1/admin/discover-sessions" in stack_ps1
+
+    # One-click .bat panel exposes all, bridge, and hermes start/stop/restart
+    for cmd in ("start all", "stop all", "restart all", "start bridge", "stop bridge", "restart bridge", "start hermes", "stop hermes", "restart hermes"):
+        assert cmd in control_bat
 
 
 def test_windows_header_title_verification_blocks_sidebar_searchbox_and_substring() -> None:

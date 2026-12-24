@@ -110,7 +110,10 @@ flowchart LR
 │   ├── build_macos_wechatbridge.sh     # 编译 macOS WeChatBridge（含 /health 与窗口标题校验补丁）
 │   ├── install_hermes_plugin.sh        # 安装软链插件至 HERMES_HOME/plugins/weixin-bridge
 │   ├── mac_stack.sh                    # macOS 一键启停与诊断脚本
-│   └── win_stack.ps1                   # Windows PowerShell 一键启停与诊断脚本
+│   ├── win_bridge.ps1                  # Windows Bridge Core 独立启停/重启脚本
+│   ├── win_hermes.ps1                  # Windows Hermes Gateway 独立启停/重启脚本
+│   ├── win_stack.ps1                   # Windows 一键总控脚本（支持 all / bridge / hermes 启停与重启）
+│   └── win_control.bat                 # Windows 双击 / CMD 一键控制面板
 ├── tests/
 │   ├── unit/                           # Bridge Core / 意图门控 / 插件 / Windows 驱动与发送端单测
 │   └── integration/                    # macOS WeFlow + Bridge Core 端到端集成测试
@@ -204,16 +207,22 @@ Windows 相关代码**全部位于本仓库内，零依赖 macOS 第三方仓库
 - **内嵌读端（`wxexport`）**：同进程监测 `Weixin.exe` 存活并以只读方式同步微信 4.2.x 本地消息与 WAL 增量；**微信尚未启动或重启时自动持续静默等待（`state: "waiting_for_wechat"`），上线即自动恢复**。
 - **内嵌写端（`Win32/UIA`）**：同进程执行锁屏检测、独立聊天窗口自动准备与直发、`AttachThreadInput` 前景复核、句柄钉死以及焦点/剪贴板自动恢复。
 
-PowerShell 一键管理命令（仅启动单一 `bridge_core` 进程）：
+PowerShell 一键管理命令（支持双击 `scripts\win_control.bat` 交互菜单，或按服务分开启停/重启）：
 
 ```powershell
 .\scripts\win_stack.ps1 doctor
-.\scripts\win_stack.ps1 start
-.\scripts\win_stack.ps1 status
+.\scripts\win_stack.ps1 start                  # 一键启动全部（Bridge Core -> Hermes Gateway）
+.\scripts\win_stack.ps1 restart                # 一键重启全部
+.\scripts\win_stack.ps1 stop                   # 一键停止全部（Hermes Gateway -> Bridge Core）
+.\scripts\win_stack.ps1 status                 # 查看两个服务状态
+
+# 也可按进程独立控制（或直接调用 scripts\win_bridge.ps1 / scripts\win_hermes.ps1）：
+.\scripts\win_stack.ps1 restart bridge         # 仅重启 Bridge Core (127.0.0.1:18790)
+.\scripts\win_stack.ps1 restart hermes         # 仅重启 Hermes Gateway（多 profile 加 -Profile <name>）
+
 .\scripts\win_stack.ps1 discover-groups
 .\scripts\win_stack.ps1 test-send "你的群@chatroom" "测试消息"
-.\scripts\win_stack.ps1 install-hermes-plugin   # 多 profile 可加 -Profile <name>
-.\scripts\win_stack.ps1 stop
+.\scripts\win_stack.ps1 install-hermes-plugin  # 多 profile 可加 -Profile <name>
 ```
 
 详细步骤请参阅 [docs/windows-hermes-testing.md](docs/windows-hermes-testing.md)（Windows 单进程部署、启动顺序与排障手册）。

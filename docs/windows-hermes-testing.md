@@ -163,7 +163,13 @@ platforms:
 
 ---
 
-## 6. 标准启动顺序与健康验活
+## 6. 标准启动顺序与一键启停/重启脚本
+
+Windows 端已将两个进程拆分为独立脚本并提供统一一键总控：
+- **`scripts\win_bridge.ps1`**：单独管理 **Bridge Core**（`127.0.0.1:18790`，`start` / `stop` / `restart` / `status`）
+- **`scripts\win_hermes.ps1`**：单独管理 **Hermes Gateway**（`start` / `stop` / `restart` / `status`，支持 `-Profile <name>`）
+- **`scripts\win_stack.ps1`**：一键总控脚本（按序启停/重启全部服务，也可指定 `bridge` 或 `hermes`）
+- **`scripts\win_control.bat`**：可直接双击打开控制面板，或在 CMD/PowerShell 中传参一键执行（自动绕过 PowerShell ExecutionPolicy）
 
 按以下顺序启动即可（**无需强制先开微信**：即使先启 Bridge Core 和 Hermes、后再登录微信，Bridge Core 也会持续静默等待并在微信上线后自动恢复）：
 
@@ -171,11 +177,18 @@ platforms:
 # 1. 环境、依赖与端口体检
 .\scripts\win_stack.ps1 doctor
 
-# 2. 启动单进程 Bridge Core (127.0.0.1:18790，内嵌 wxexport 读端 + Win32/UIA 写端)
+# 2. 一键启动全部服务（先启动 Bridge Core 等待健康，再启动 Hermes Gateway）
 .\scripts\win_stack.ps1 start
+# 多 profile 可指定：.\scripts\win_stack.ps1 start -Profile work
 
-# 3. 检查服务健康状态
+# 3. 检查全部服务状态
 .\scripts\win_stack.ps1 status
+
+# 4. 单独启动 / 停止 / 重启某个进程
+.\scripts\win_bridge.ps1 restart                # 仅重启 Bridge Core（等价 .\scripts\win_stack.ps1 restart bridge）
+.\scripts\win_hermes.ps1 restart                # 仅重启 Hermes Gateway（等价 .\scripts\win_stack.ps1 restart hermes）
+.\scripts\win_stack.ps1 restart                 # 一键重启全部（先停 Hermes 再停 Bridge，再顺序拉起）
+.\scripts\win_stack.ps1 stop                    # 一键停止全部
 ```
 
 预期状态（`http://127.0.0.1:18790/v1/health`）：
@@ -189,24 +202,20 @@ platforms:
 .\scripts\win_stack.ps1 test-send "你的群@chatroom" "Windows Bridge 连通测试"
 ```
 
-### 启动 Hermes Gateway
+### 自定义 Hermes 启动路径 / 远程接入说明
 
-本机 Windows 直接运行：
+若本机使用自定义目录或源码开发环境运行 Hermes，可在 `.env` 中按需补充（仅由 `win_hermes.ps1` 读取，不会覆盖 Hermes profile 自身的插件凭据）：
 
-```powershell
-hermes gateway run
-```
-
-若使用自定义数据目录 / 开发环境运行 Hermes：
-
-```powershell
-$env:PYTHONPATH = "D:\work\hermes\hermes-agent"
-$env:HERMES_HOME = "D:\work\hermes\hermes-dev-data"
-$env:HERMES_RUNTIME_DIR = "D:\work\hermes\hermes-dev-data\tools"
-hermes gateway run
+```dotenv
+HERMES_PROFILE=
+HERMES_HOME=D:\work\hermes\hermes-dev-data
+HERMES_RUNTIME_DIR=D:\work\hermes\hermes-dev-data\tools
+HERMES_PYTHON=D:\work\hermes\hermes-agent\.venv\Scripts\python.exe
+HERMES_PYTHONPATH=D:\work\hermes\hermes-agent
 ```
 
 若让 **Mac / Linux 上的 Hermes 远程接入 Windows Bridge Core**：
+- Windows 端只需单独运行 Bridge Core：`.\scripts\win_bridge.ps1 start`（或 `.\scripts\win_stack.ps1 start bridge`）；
 - 通过 SSH 端口转发（例如 `ssh -L 18790:127.0.0.1:18790 user@win-host`）或 Tailscale / WireGuard 内网隧道暴露 `18790`（不要直接裸露公网），并将远端 Hermes `.env` 中的 `WEIXIN_BRIDGE_URL` 与 `WEIXIN_BRIDGE_TOKEN` 对齐。
 
 ---
@@ -236,18 +245,22 @@ hermes gateway run
 ### 日常运维命令
 
 ```powershell
-# 停止 Windows 单进程 Bridge Core
+# 一键停止 / 重启全部服务（Bridge Core + Hermes Gateway）
 .\scripts\win_stack.ps1 stop
+.\scripts\win_stack.ps1 restart
+
+# 或按服务分开停止 / 重启
+.\scripts\win_bridge.ps1 restart
+.\scripts\win_hermes.ps1 restart
 
 # 更新代码后重启
 git pull origin main
 uv pip install --python .venv\Scripts\python.exe -e ".[windows-wxexport]"
-.\scripts\win_stack.ps1 stop
-.\scripts\win_stack.ps1 start
-.\scripts\win_stack.ps1 install-hermes-plugin   # 若插件代码有更新，重新同步后重启 Hermes Gateway
+.\scripts\win_stack.ps1 install-hermes-plugin   # 若插件代码有更新，重新同步插件
+.\scripts\win_stack.ps1 restart
 ```
 
-运行日志位于 `logs\stack\`（`bridge_core.out.log` / `bridge_core.err.log`），审计日志位于 `logs\audit\`。
+运行日志位于 `logs\stack\`（`bridge_core.out.log` / `bridge_core.err.log`、`hermes_gateway.out.log` / `hermes_gateway.err.log`），审计日志位于 `logs\audit\`。
 
 ### 常见故障排查表
 

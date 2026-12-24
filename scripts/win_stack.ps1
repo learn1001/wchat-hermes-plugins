@@ -1,12 +1,22 @@
-﻿<#
+<#
 .SYNOPSIS
-Windows WeChat Bridge + Hermes single-process operational helper script.
-Bridge Core hosts both embedded wxexport reader and Win32/UIA sender in ONE process (127.0.0.1:18790)
-and automatically waits for WeChat (Weixin.exe) whenever WeChat is not yet running or restarts.
+Windows WeChat Bridge + Hermes one-click orchestrator script.
+Delegates service lifecycle to dedicated per-process scripts:
+  - scripts\win_bridge.ps1 : Bridge Core (127.0.0.1:18790, embedded wxexport reader + Win32/UIA sender)
+  - scripts\win_hermes.ps1 : Hermes Gateway (hermes gateway run)
+
+.EXAMPLE
+.\scripts\win_stack.ps1 start                  # Start ALL (bridge -> hermes)
+.\scripts\win_stack.ps1 stop                   # Stop ALL (hermes -> bridge)
+.\scripts\win_stack.ps1 restart                # Restart ALL
+.\scripts\win_stack.ps1 restart bridge         # Restart Bridge Core only
+.\scripts\win_stack.ps1 restart hermes         # Restart Hermes Gateway only
+.\scripts\win_stack.ps1 restart hermes -Profile work
+.\scripts\win_stack.ps1 status                 # Show status of all services
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("doctor", "start", "stop", "status", "discover-groups", "test-send", "install-hermes-plugin")]
+    [ValidateSet("doctor", "start", "stop", "restart", "status", "discover-groups", "test-send", "install-hermes-plugin")]
     [string]$Command = "doctor",
     [Parameter(Position = 1)]
     [string]$Arg1 = "",
@@ -18,10 +28,8 @@ param(
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $WchatRoot = Split-Path -Parent $ScriptDir
-$BuildDir = Join-Path $WchatRoot ".build"
-$PidDir = Join-Path $BuildDir "pids"
-$LogDir = Join-Path $WchatRoot "logs\stack"
-New-Item -ItemType Directory -Force -Path $PidDir, $LogDir | Out-Null
+$BridgeScript = Join-Path $ScriptDir "win_bridge.ps1"
+$HermesScript = Join-Path $ScriptDir "win_hermes.ps1"
 
 function Get-VenvPython {
     $cand = Join-Path $WchatRoot ".venv\Scripts\python.exe"
@@ -65,8 +73,33 @@ function Test-PortListening([int]$Port) {
     }
 }
 
+function Resolve-Target([string]$RawTarget) {
+    $t = if ($RawTarget) { $RawTarget.Trim().ToLowerInvariant() } else { "all" }
+    switch ($t) {
+        "all" { return "all" }
+        "bridge" { return "bridge" }
+        "bridge_core" { return "bridge" }
+        "hermes" { return "hermes" }
+        "hermes_gateway" { return "hermes" }
+        "gateway" { return "hermes" }
+        default { throw "Unknown service target '$RawTarget'. Use: all, bridge, or hermes." }
+    }
+}
+
+function Invoke-Bridge([string]$Action) {
+    & $BridgeScript -Action $Action
+}
+
+function Invoke-Hermes([string]$Action) {
+    if ($Profile) {
+        & $HermesScript -Action $Action -Profile $Profile
+    } else {
+        & $HermesScript -Action $Action
+    }
+}
+
 function Cmd-Doctor {
-    Write-Host "=== Windows Stack Doctor (Single-Process Bridge Core) ==="
+    Write-Host "=== Windows Stack Doctor (Bridge Core + Hermes Gateway) ==="
     $py = Get-VenvPython
     Write-Host "[INFO] Python: $py"
     $wc = Get-Process -Name "WeChat", "Weixin" -ErrorAction SilentlyContinue
@@ -79,9 +112,9 @@ function Cmd-Doctor {
         Write-Host "[OK] wchat .env exists"
         Import-DotEnv (Join-Path $WchatRoot ".env")
         if (-not $env:BRIDGE_API_TOKEN) {
-            Write-Host "[WARN] BRIDGE_API_TOKEN is empty in .env — Bridge Core will refuse to start in Windows mode (fail-closed)"
+            Write-Host "[WARN] BRIDGE_API_TOKEN is empty in .env - Bridge Core will refuse to start in Windows mode (fail-closed)"
         } elseif ($env:BRIDGE_API_TOKEN -eq "change_me_to_random_hex") {
-            Write-Host "[WARN] BRIDGE_API_TOKEN is still placeholder 'change_me_to_random_hex' — replace with a random hex secret"
+            Write-Host "[WARN] BRIDGE_API_TOKEN is still placeholder 'change_me_to_random_hex' - replace with a random hex secret"
         }
     } else {
         Write-Host "[WARN] wchat .env missing (copy .env.example -> .env and set BRIDGE_API_TOKEN)"
@@ -105,91 +138,51 @@ function Cmd-Doctor {
         Write-Host "[WARN] wxexport not installed in venv yet (install via: uv pip install --python .venv\Scripts\python.exe -e `".[windows-wxexport]`")"
     }
 
+    $hermesCmd = Get-Command "hermes" -ErrorAction SilentlyContinue
+    if ($hermesCmd) {
+        Write-Host "[OK] Hermes CLI found: $($hermesCmd.Source)"
+    } else {
+        Write-Host "[INFO] 'hermes' not on PATH (set HERMES_CMD or HERMES_PYTHON/HERMES_PYTHONPATH in .env if using custom checkout)"
+    }
+
     $listening = Test-PortListening 18790
     $tag = if ($listening) { "[OK] listening" } else { "[INFO] not listening" }
-    Write-Host ("    port {0,-5} (Bridge Core — embedded reader + sender): {1}" -f 18790, $tag)
+    Write-Host ("    port {0,-5} (Bridge Core - embedded reader + sender): {1}" -f 18790, $tag)
     if (-not $listening) {
-        Write-Host "[INFO] Start the single-process Windows Bridge Core with: .\scripts\win_stack.ps1 start"
-    }
-}
-
-function Start-Bg([string]$Name, [string[]]$PythonArgs) {
-    $pidFile = Join-Path $PidDir "$Name.pid"
-    if (Test-Path $pidFile) {
-        $oldPid = Get-Content $pidFile
-        if (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) {
-            Write-Host "[$Name] already running (pid $oldPid)"
-            return
-        }
-    }
-    $py = Get-VenvPython
-    $outLog = Join-Path $LogDir "$Name.out.log"
-    $errLog = Join-Path $LogDir "$Name.err.log"
-    $proc = Start-Process -FilePath $py -ArgumentList $PythonArgs -WorkingDirectory $WchatRoot -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
-    Set-Content -Path $pidFile -Value $proc.Id
-    Write-Host "[$Name] started (pid $($proc.Id))"
-}
-
-function Stop-Bg([string]$Name) {
-    $pidFile = Join-Path $PidDir "$Name.pid"
-    if (Test-Path $pidFile) {
-        $pidVal = Get-Content $pidFile
-        Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue
-        Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
-        Write-Host "[$Name] stopped (pid $pidVal)"
-    } else {
-        Write-Host "[$Name] not running"
+        Write-Host "[INFO] Start all Windows services with: .\scripts\win_stack.ps1 start (or double-click scripts\win_control.bat)"
     }
 }
 
 switch ($Command) {
     "doctor" { Cmd-Doctor }
     "start" {
-        Import-DotEnv (Join-Path $WchatRoot ".env")
-        if (-not $env:BRIDGE_API_TOKEN -and ($env:WCHAT_ALLOW_INSECURE_NO_AUTH -notin @("1", "true", "yes"))) {
-            throw "BRIDGE_API_TOKEN must be configured in .env before starting Bridge Core in Windows mode."
-        }
-        [Environment]::SetEnvironmentVariable("WCHAT_BRIDGE_CONFIG", (Join-Path $WchatRoot "config\bridge.windows.yaml"), "Process")
-
-        # Clean up any legacy separate reader/sender pids from older multi-process runs
-        foreach ($legacy in @("wxexport_reader", "windows_sender", "chatlog")) {
-            $legacyPid = Join-Path $PidDir "$legacy.pid"
-            if (Test-Path $legacyPid) { Stop-Bg $legacy }
-        }
-
-        Start-Bg "bridge_core" @("-m", "bridge_core")
-        $health = $null
-        for ($i = 0; $i -lt 30; $i++) {
-            Start-Sleep -Milliseconds 500
-            try {
-                $health = Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/health" -TimeoutSec 20
-                break
-            } catch {
-                # Bridge Core still initializing
-            }
-        }
-        if (-not $health) {
-            throw "Bridge Core did not become healthy on 127.0.0.1:18790; check logs\stack\bridge_core.err.log"
-        }
-        $health | ConvertTo-Json -Compress
-        if (-not $health.online) {
-            Write-Host "[INFO] Bridge Core is running (state=$($health.state)) — waiting automatically for WeChat (Weixin.exe) to start and log in."
-        }
+        $target = Resolve-Target $Arg1
+        if ($target -eq "all" -or $target -eq "bridge") { Invoke-Bridge "start" }
+        if ($target -eq "all" -or $target -eq "hermes") { Invoke-Hermes "start" }
     }
     "stop" {
-        Stop-Bg "bridge_core"
-        # Also stop any legacy helper processes if left behind
-        foreach ($legacy in @("windows_sender", "wxexport_reader", "chatlog")) {
-            if (Test-Path (Join-Path $PidDir "$legacy.pid")) { Stop-Bg $legacy }
+        $target = Resolve-Target $Arg1
+        # Stop Hermes first, then Bridge Core
+        if ($target -eq "all" -or $target -eq "hermes") { Invoke-Hermes "stop" }
+        if ($target -eq "all" -or $target -eq "bridge") { Invoke-Bridge "stop" }
+    }
+    "restart" {
+        $target = Resolve-Target $Arg1
+        if ($target -eq "all") {
+            Invoke-Hermes "stop"
+            Invoke-Bridge "stop"
+            Invoke-Bridge "start"
+            Invoke-Hermes "start"
+        } elseif ($target -eq "bridge") {
+            Invoke-Bridge "restart"
+        } elseif ($target -eq "hermes") {
+            Invoke-Hermes "restart"
         }
     }
     "status" {
-        try {
-            $r = Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/health" -TimeoutSec 5
-            Write-Host "http://127.0.0.1:18790/v1/health => $($r | ConvertTo-Json -Compress)"
-        } catch {
-            Write-Host "http://127.0.0.1:18790/v1/health => unreachable"
-        }
+        $target = Resolve-Target $Arg1
+        if ($target -eq "all" -or $target -eq "bridge") { Invoke-Bridge "status" }
+        if ($target -eq "all" -or $target -eq "hermes") { Invoke-Hermes "status" }
     }
     "discover-groups" {
         Import-DotEnv (Join-Path $WchatRoot ".env")
