@@ -1,4 +1,4 @@
-"""Data models and configuration for the local wxexport_reader HTTP service."""
+"""Data models and configuration for the embedded wxexport_reader backend."""
 
 from __future__ import annotations
 
@@ -24,10 +24,8 @@ def default_cache_dir() -> Path:
 
 @dataclass(frozen=True)
 class ReaderConfig:
-    """Runtime settings for wxexport_reader (read-only access to original WeChat data)."""
+    """Runtime settings for embedded wxexport_reader (read-only access to original WeChat data)."""
 
-    host: str = "127.0.0.1"
-    port: int = 5035
     wechat_root: Optional[Path] = None
     account: Optional[str] = None
     cache_dir: Path = default_cache_dir()
@@ -36,15 +34,11 @@ class ReaderConfig:
 
     @classmethod
     def from_env(cls) -> "ReaderConfig":
-        host = os.getenv("WXEXPORT_READER_HOST", "127.0.0.1").strip() or "127.0.0.1"
-        port = int(os.getenv("WXEXPORT_READER_PORT", "5035"))
         root_raw = os.getenv("WXEXPORT_WECHAT_ROOT", "").strip()
         account_raw = os.getenv("WXEXPORT_ACCOUNT", "").strip()
         min_refresh_ms = float(os.getenv("WXEXPORT_MIN_REFRESH_MS", "250"))
         cleanup_raw = os.getenv("WXEXPORT_CLEANUP_ON_STOP", "").strip().lower()
         return cls(
-            host=host,
-            port=port,
             wechat_root=Path(root_raw) if root_raw else None,
             account=account_raw or None,
             cache_dir=default_cache_dir(),
@@ -55,7 +49,7 @@ class ReaderConfig:
 
 @dataclass(frozen=True)
 class ReaderHealth:
-    """Health snapshot exposed by wxexport backend / GET /health."""
+    """Health snapshot exposed by the embedded wxexport backend."""
 
     status: str  # "ok" | "waiting" | "degraded"
     wxid: str = ""

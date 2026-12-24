@@ -75,19 +75,23 @@ TYPESAFE_API_KEY=
 MY_WXID=wxid_your_account_id
 WEIXIN_BRIDGE_BOT_NAME=Hermes助手
 
-# Windows 读端配置（wxexport | chatlog）
-WCHAT_WINDOWS_READ_BACKEND=wxexport
-WXEXPORT_HTTP_URL=http://127.0.0.1:5035
+# Windows 单进程内嵌配置（Bridge Core 同进程托管 wxexport 读端 + Win32/UIA 写端，无需额外进程）
 # 可选：显式指定微信数据目录与账号目录（留空则自动探测；例如 E:\xwechat_files 与 wxid_xxxx_c3f4）
 WXEXPORT_WECHAT_ROOT=
 WXEXPORT_ACCOUNT=
 WXEXPORT_POLL_INTERVAL_MS=800
+WINDOWS_WAIT_WECHAT_INTERVAL_MS=2500
 # 可选：解密缓存目录，默认 %LOCALAPPDATA%\Hermes\wxexport-reader\（原始微信数据库严格只读不修改）
 # WXEXPORT_CACHE_DIR=
-# 可选：设为 true 可在停止 wxexport_reader 时自动清理临时明文库缓存（绝不删除原始微信数据）
+# 可选：设为 true 可在停止 Bridge Core 时自动清理临时明文库缓存（绝不删除原始微信数据）
 # WXEXPORT_CLEANUP_ON_STOP=false
-# windows_sender 可选本地鉴权 Token（不为空时 Bridge Core 自动携带）
-WINDOWS_SENDER_TOKEN=
+# 发送低干扰配置
+WINDOWS_SENDER_AUTO_PREPARE=true
+WINDOWS_SENDER_DETACHED_ONLY=false
+WINDOWS_SENDER_IDLE_THRESHOLD_MS=1200
+WINDOWS_SENDER_IDLE_WAIT_MAX_MS=6000
+WINDOWS_SENDER_RESTORE_FOCUS=true
+WINDOWS_SENDER_RESTORE_CLIPBOARD=true
 ```
 
 ### 4.2 配置群聊白名单（`config/sessions.yaml`）
@@ -161,30 +165,24 @@ platforms:
 
 ## 6. 标准启动顺序与健康验活
 
-按以下顺序启动即可：
+按以下顺序启动即可（**无需强制先开微信**：即使先启 Bridge Core 和 Hermes、后再登录微信，Bridge Core 也会持续静默等待并在微信上线后自动恢复）：
 
 ```powershell
-# 1. 确保微信 PC 客户端已登录并保持运行
-
-# 2. 环境、依赖与端口体检
+# 1. 环境、依赖与端口体检
 .\scripts\win_stack.ps1 doctor
 
-# 3. 启动 wxexport_reader (5035)、windows_sender (5034) 与 Bridge Core (18790)
+# 2. 启动单进程 Bridge Core (127.0.0.1:18790，内嵌 wxexport 读端 + Win32/UIA 写端)
 .\scripts\win_stack.ps1 start
-# 如需切换至 chatlog 读端：
-# .\scripts\win_stack.ps1 start -ReadBackend chatlog
-# .\scripts\win_stack.ps1 start -ReadBackend chatlog -ChatlogExe "C:\Path\To\chatlog.exe"
 
-# 4. 检查各服务健康状态
+# 3. 检查服务健康状态
 .\scripts\win_stack.ps1 status
 ```
 
-预期状态：
-- `http://127.0.0.1:5035/health`（`wxexport` 模式）返回 `status: "ok"` 且 `database_ready: true`；
-- `http://127.0.0.1:5034/health` 返回 `status: "ok"`，`desktop_locked: false`，`wechat_running: true`；
-- `http://127.0.0.1:18790/v1/health` 返回 `status: "ok"` 且 **`online: true`**（若 `online: false` 表示读端尚未就绪，可查看 `5035/health` 的 `error_code` / `detail`）。
+预期状态（`http://127.0.0.1:18790/v1/health`）：
+- **微信已登录运行**：返回 `status: "ok"`、`online: true`、`state: "ready"`、`wechat_running: true`；
+- **微信尚未启动或未登录**：返回 `status: "ok"`、`online: false`、`state: "waiting_for_wechat"`、`wechat_running: false`，后台自动每 `2.5s` 检测一次，微信上线后自动切换为 `ready`。
 
-验证群发现与手动发消息（确认发消息与回声 ACK 正常）：
+验证群发现（直接向 Bridge Core 查询）与手动发消息（确认发消息与回声 ACK 正常）：
 
 ```powershell
 .\scripts\win_stack.ps1 discover-groups
@@ -216,9 +214,9 @@ hermes gateway run
 ## 7. 群聊功能与安全护栏验收
 
 > **全自动低干扰模式（免手动操作 + 独立窗口优先）**：
-> - `Bridge Core` 启动后会自动调用 `windows_sender` 的 `POST /prepare`（默认开启 `WINDOWS_SENDER_AUTO_PREPARE=true`），自动定位 `config/sessions.yaml` 中允许发送（`allow_send: true`）的群，通过侧边栏定位 + 双击/右键「独立窗口显示」将其弹出为独立聊天窗口，并在完成后自动切回你原本的前景窗口。
+> - `Bridge Core` 检测到微信上线就绪后，会在进程内自动执行独立窗口准备（默认开启 `WINDOWS_SENDER_AUTO_PREPARE=true`），定位 `config/sessions.yaml` 中允许发送（`allow_send: true`）的群，通过侧边栏定位 + 双击/右键「独立窗口显示」将其弹出为独立聊天窗口，并在完成后自动切回你原本的前景窗口。
 > - 后续发送按三级路由自动执行：**① 独立聊天窗口直发（免 `Ctrl+F`、免 OCR） → ② 主窗口当前已在该群时直接聚焦输入框发送（免 `Ctrl+F`） → ③ 仅当前会话不一致时才执行 `Ctrl+F` 搜索**；且每次发送前都会等待键鼠短暂停顿（`WINDOWS_SENDER_IDLE_THRESHOLD_MS=1200`）、发送后自动恢复原前景窗口焦点、鼠标位置和剪贴板文本。
-> - 可通过 `http://127.0.0.1:5034/health` 的 `detached_chat_windows` 查看已就绪的独立聊天窗口；若希望彻底禁用 `Ctrl+F` 回退，可设 `WINDOWS_SENDER_DETACHED_ONLY=true`。
+> - 若希望彻底禁用 `Ctrl+F` 回退，可在 `.env` 中设 `WINDOWS_SENDER_DETACHED_ONLY=true`。
 
 1. **普通群友闲聊（未 `@`）**：发 `中午吃什么？` → TypeSafe 门控判定拒绝，**静默不回复**。
 2. **未 `@` 但明确向 AI 求助**：发 `小赫，把刚才那个排查命令再发一遍` → TypeSafe 判定 `reply_required` 且分数达到阈值 → **携带最近 10 条群上下文触发 Hermes 回复**。
@@ -238,28 +236,28 @@ hermes gateway run
 ### 日常运维命令
 
 ```powershell
-# 停止 Windows 栈（bridge_core / windows_sender / wxexport_reader / chatlog）
+# 停止 Windows 单进程 Bridge Core
 .\scripts\win_stack.ps1 stop
 
 # 更新代码后重启
 git pull origin main
 uv pip install --python .venv\Scripts\python.exe -e ".[windows-wxexport]"
 .\scripts\win_stack.ps1 stop
-.\scripts\win_stack.ps1 start -ReadBackend wxexport
+.\scripts\win_stack.ps1 start
 .\scripts\win_stack.ps1 install-hermes-plugin   # 若插件代码有更新，重新同步后重启 Hermes Gateway
 ```
 
-运行日志位于 `logs\stack\`（`wxexport_reader.out.log` / `wxexport_reader.err.log` / `windows_sender.out.log` / `windows_sender.err.log` / `bridge_core.out.log` / `bridge_core.err.log`），审计日志位于 `logs\audit\`。
+运行日志位于 `logs\stack\`（`bridge_core.out.log` / `bridge_core.err.log`），审计日志位于 `logs\audit\`。
 
 ### 常见故障排查表
 
 | 现象 / 错误 | 原因 | 处理方式 |
 | --- | --- | --- |
-| `5035/health` 返回 `degraded`（`KEY_CAPTURE_FAILED` / `DATA_DIR_NOT_FOUND` / `ACCOUNT_SELECTION_ERROR` / `WAL_CORRUPT_OR_BUSY`） | 微信未登录、数据目录非默认位置、多账号未指定或数据库迁移/WAL 异常 | 确认微信 4.2.x 已登录运行（必要时以管理员权限运行终端），并在 `.env` 中显式设置 `WXEXPORT_WECHAT_ROOT` 与 `WXEXPORT_ACCOUNT` 后重启栈 |
-| `18790/v1/health` 返回 `online: false`，日志出现 `WinError 1225` | 读端（`wxexport_reader` `5035` 或 `chatlog` `5030`）未启动或端口不一致 | 先检查 `.\scripts\win_stack.ps1 status` 确认读端就绪，再执行 `.\scripts\win_stack.ps1 stop && .\scripts\win_stack.ps1 start` |
+| `18790/v1/health` 返回 `online: false`、`state: "waiting_for_wechat"` | 微信（`Weixin.exe`）尚未启动或未扫码登录 | 正常等待态，直接启动并登录微信即可自动转为 `ready`（无需重启 Bridge Core） |
+| `18790/v1/health` 返回 `state: "degraded"`（`KEY_CAPTURE_FAILED` / `DATA_DIR_NOT_FOUND` / `ACCOUNT_SELECTION_ERROR` / `WAL_CORRUPT_OR_BUSY`） | 数据目录非默认位置、多账号未指定、权限不足或数据库迁移/WAL 异常 | 确认微信 4.2.x 已登录运行（必要时以管理员权限运行终端），并在 `.env` 中显式设置 `WXEXPORT_WECHAT_ROOT` 与 `WXEXPORT_ACCOUNT` 后重启 `.\scripts\win_stack.ps1 stop && .\scripts\win_stack.ps1 start` |
 | 发送返回 `409 DESKTOP_LOCKED` | 锁屏（`Win+L`）或 RDP 窗口最小化/断开导致无交互桌面 | 关闭自动锁屏，保持物理显示器、虚拟显示器或前台活跃交互会话 |
-| 发送返回 `422 WINDOW_TITLE_MISMATCH` / `422 WINDOW_TITLE_UNVERIFIABLE` | 切群后微信窗口标题栏与 `expected_window_title` 不一致，或微信 4.2 自绘界面无法通过窗口标题栏本地 OCR 校验 | 1) 确认 `config/sessions.yaml` 的 `search_target`/`expected_window_title` 与群名完全一致且无重名群；2) 保持微信窗口位于前台且未最小化/遮挡；3) 微信 4.2 默认调用 Windows 10/11 内置 WinRT OCR 校验右上角标题栏，若本机精简系统缺失中文 OCR 语言包，可额外安装 `pip install rapidocr-onnxruntime` 作为离线 OCR 引擎；**不要在生产环境长期开启 `WINDOWS_SENDER_ALLOW_UNVERIFIED`** |
-| UIA 无法聚焦微信或输入无反应 | 权限隔离（UIPI）：微信以管理员运行而 `windows_sender` 为普通权限 | 确保微信客户端与 `windows_sender` 以相同权限级别运行 |
-| 群里 `@` 机器人没有触发快速放行 | 读端未返回 `isSelf` 且 `.env` 的 `MY_WXID` 与群成员 ID 不一致 | 核对 `.env` 中 `MY_WXID` 与 `5035/api/v1/chatroom` 返回的群成员 wxid 一致，查看 Hermes 日志是否有 `resolved group nickname` |
+| 发送返回 `503 WECHAT_FOREGROUND_FAILED` 或 `422 WECHAT_NOT_FOREGROUND` | 权限隔离（UIPI）或窗口焦点抢占失败 | 确保微信客户端与 `Bridge Core` 以相同权限级别运行，避免在高权限窗口活跃时发送 |
+| 发送返回 `422 WINDOW_TITLE_MISMATCH` / `422 WINDOW_TITLE_UNVERIFIABLE` | 切群后微信窗口标题栏与 `expected_window_title` 不一致，或微信 4.2 自绘界面无法通过窗口标题栏本地 OCR 校验 | 1) 确认 `config/sessions.yaml` 的 `search_target`/`expected_window_title` 与群名完全一致且无重名群；2) 保持微信窗口位于前台或已弹出独立聊天窗口；3) 若本机精简系统缺失中文 WinRT OCR 语言包，可额外安装 `pip install rapidocr-onnxruntime`；**不要在生产环境长期开启 `WINDOWS_SENDER_ALLOW_UNVERIFIED`** |
+| 群里 `@` 机器人没有触发快速放行 | 读端未返回 `isSelf` 且 `.env` 的 `MY_WXID` 与群成员 ID 不一致 | 核对 `.env` 中 `MY_WXID` 与 `GET /v1/sessions/<id>/members` 返回的群成员 wxid 一致，查看 Hermes 日志是否有 `resolved group nickname` |
 | 本机存在异常系统代理（如 `:1`） | 系统代理环境变量畸形 | 本地端均已内置 `trust_env=False` 与 WS `proxy=None`；如仍需强制关闭 TypeSafe 代理，可在 `.env` 增加 `TYPESAFE_TRUST_ENV=false` |
 | 多 profile 下插件连错 Bridge 地址 | 配置写进了系统全局环境而非目标 profile | 将 `WEIXIN_BRIDGE_URL`/`TOKEN`/`TYPESAFE_API_KEY` 写入各自 profile 的 `.env` 或 `config.yaml`，不要依赖进程全局环境变量 |

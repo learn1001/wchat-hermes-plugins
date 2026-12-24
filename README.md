@@ -72,7 +72,7 @@ flowchart LR
 │   │   ├── _weflow_common.py           # WeFlow ChatLab 消息标准化公共解析
 │   │   ├── synthetic.py                # 合成测试驱动
 │   │   ├── macos.py                    # macOS 驱动（weflow-api-cli + WeChatBridge）
-│   │   ├── windows.py                  # Windows 驱动（wxexport_reader / chatlog + windows_sender）
+│   │   ├── windows.py                  # Windows 单进程内嵌驱动（同进程托管 wxexport + Win32/UIA）
 │   │   └── linux.py                    # Linux 驱动（linux_reader / chatlog + linux_sender）
 │   ├── app.py                          # REST + WebSocket API 入口
 │   ├── audit.py                        # 敏感信息脱敏审计日志
@@ -82,13 +82,12 @@ flowchart LR
 │   ├── models.py                       # 核心数据模型与状态枚举
 │   ├── send_queue.py                   # 全局串行发送队列与 ACK 状态机
 │   └── store.py                        # SQLite WAL 游标、去重、投递记录存储
-├── windows_sender/                     # Windows 自包含写端服务（Win32 ctypes + uiautomation）
-│   ├── backend.py                      # 锁屏/RDP检测、微信窗口定位、标题校验与 UIA 发送
-│   └── server.py                       # HTTP 服务（127.0.0.1:5034，GET /health, POST /send）
-├── wxexport_reader/                    # Windows 本地只读 HTTP 读端（基于 wxexport，适配微信 4.2.x）
-│   ├── parser.py                       # 明文 SQLite / ext_buffer protobuf 解析与消息标准化
-│   ├── backend.py                      # wxexport 密钥缓存、WAL 增量合并与降级诊断
-│   └── server.py                       # 回环 HTTP 服务（127.0.0.1:5035，兼容 chatlog 契约）
+├── windows_sender/                     # Windows 内嵌写端模块（由 Bridge Core 同进程调用）
+│   ├── backend.py                      # 锁屏/RDP检测、独立窗口直发、AttachThreadInput 前景复核与 UIA 发送
+│   └── executor.py                     # 串行 UI 准备与三级路由发送执行器
+├── wxexport_reader/                    # Windows 内嵌读端模块（由 Bridge Core 同进程调用，适配微信 4.2.x）
+│   ├── parser.py                       # 明文 SQLite / ext_buffer protobuf 解析与消息标准化（Linux 复用）
+│   └── backend.py                      # Weixin.exe 进程存活等待、密钥缓存、WAL 增量合并与重启自恢复
 ├── linux_sender/                       # Linux X11 自包含写端服务（xdotool + xprop + xclip + OCR）
 │   ├── backend.py                      # X11 锁屏检测、进程归属校验、独立窗口直发与焦点/剪贴板恢复
 │   └── server.py                       # HTTP 服务（127.0.0.1:5036，GET /health, POST /prepare, POST /send）
@@ -134,10 +133,8 @@ flowchart LR
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
-# Windows 真机完整依赖（windows_sender + 内置 wxexport_reader 读端，推荐微信 4.2.x）：
+# Windows 真机完整依赖（单进程 Bridge Core 内嵌 wxexport 读端 + Win32/UIA 写端，推荐微信 4.2.x）：
 # pip install -e ".[dev,windows-wxexport]"
-# 若仅安装写端依赖（外部 chatlog 读端）：
-# pip install -e ".[dev,windows]"
 ```
 
 复制环境变量模板并设置严格权限（**严禁将任何真实密钥提交到 Git 或写入配置文件**）：
@@ -153,7 +150,6 @@ chmod 600 .env
 - `WEIXIN_BRIDGE_URL`：Bridge Core 地址，默认 `http://127.0.0.1:18790`
 - `TYPESAFE_API_KEY`：TypeSafe AI System One API Key（未配置时仅 `@` 消息会放行，非 `@` 消息静默丢弃）
 - `WEIXIN_BRIDGE_HOME_CHANNEL`：可选默认通知/定时任务目标 `session_id`
-- `WINDOWS_SENDER_TOKEN`：Windows 端 `windows_sender` 可选鉴权 Token
 
 ### 2. 配置会话白名单 (`config/sessions.yaml`)
 
@@ -202,15 +198,13 @@ macOS 联调需配合辅助功能（Accessibility）权限、WeFlow 读端及 `W
 
 详细步骤请参阅 [docs/macos-hermes-testing.md](docs/macos-hermes-testing.md)。
 
-### 5. Windows 端启动与联调
+### 5. Windows 端启动与联调（单进程模式）
 
-Windows 相关代码**全部位于本仓库内，零依赖 macOS 第三方仓库**：
-- **写端（发消息）**：使用仓库内置 `windows_sender`（`127.0.0.1:5034`），直接通过 Win32 `OpenInputDesktop` 拦截锁屏/RDP 断开状态，并用 `uiautomation` 严格校验 `expectedWindowTitle` 后发送消息。
-- **读端（收消息）**：默认使用仓库内置读端，无需额外桌面软件：
-  - **内置 `wxexport_reader`（默认，适配微信 4.2.x）**：安装 `pip install -e ".[windows-wxexport]"` 后由 `win_stack.ps1 start` 自动拉起（`127.0.0.1:5035`），基于 `wxexport` 只读解密本地数据库并自动合并 WAL 增量
-  - **Go `chatlog`（可选备选）**：若本地已有 `chatlog.exe` 归档或社区 Fork，可传 `-ReadBackend chatlog` 对接 `http://127.0.0.1:5030`（原上游仓库已下线）
+Windows 相关代码**全部位于本仓库内，零依赖 macOS 第三方仓库**，且读写两端均已内嵌进单一 **`Bridge Core` 进程（`127.0.0.1:18790`）**：
+- **内嵌读端（`wxexport`）**：同进程监测 `Weixin.exe` 存活、提取密钥并只读解密微信 4.2.x 本地库（自动合并 WAL 增量）；**微信尚未启动或重启时自动持续静默等待（`state: "waiting_for_wechat"`），上线即自动恢复**。
+- **内嵌写端（`Win32/UIA`）**：同进程执行锁屏检测、独立聊天窗口自动准备与直发、`AttachThreadInput` 前景复核、句柄钉死以及焦点/剪贴板自动恢复。
 
-PowerShell 一键管理命令：
+PowerShell 一键管理命令（仅启动单一 `bridge_core` 进程）：
 
 ```powershell
 .\scripts\win_stack.ps1 doctor
@@ -222,9 +216,11 @@ PowerShell 一键管理命令：
 .\scripts\win_stack.ps1 stop
 ```
 
-（若读端切换为 Go `chatlog`，可传 `-ReadBackend chatlog`，或在 `.env` 中设置 `WCHAT_WINDOWS_READ_BACKEND=chatlog`。）
+详细步骤请参阅 [docs/windows-hermes-testing.md](docs/windows-hermes-testing.md)（Windows 单进程部署、启动顺序与排障手册）。
 
-详细步骤请参阅 [docs/windows-hermes-testing.md](docs/windows-hermes-testing.md)（Windows 完整部署、读端配置、启动顺序与排障手册）。
+### 6. Linux 端启动与联调（Phase 4）
+
+支持原生 Linux X11 桌面与 `lscr.io/linuxserver/weixin` Docker 容器（内置 Selkies Web 远程扫码登录），详细步骤请参阅 [docs/linux-hermes-testing.md](docs/linux-hermes-testing.md)。
 
 ---
 
@@ -248,13 +244,14 @@ PowerShell 一键管理命令：
 .venv/bin/pytest -v
 ```
 
-当前测试覆盖 Bridge Core 状态机、游标防重放、白名单护栏、TypeSafe 意图门控、Hermes 插件注册、Windows 发送端与 `wxexport_reader` / `chatlog` 驱动（以及 macOS 合成 `weflow-api-cli` 端到端链路）。
+当前测试覆盖 Bridge Core 状态机、游标防重放、白名单护栏、TypeSafe 意图门控、Hermes 插件注册、Windows 单进程内嵌读写驱动与微信进程等待恢复、Linux X11 读写栈以及 macOS 合成 `weflow-api-cli` 端到端链路。
 
 ---
 
 ## 详细文档
 
 - [macOS + Hermes 真机联调手册](docs/macos-hermes-testing.md)
-- [Windows 部署与启动手册](docs/windows-hermes-testing.md)
+- [Windows 单进程部署与启动手册](docs/windows-hermes-testing.md)
+- [Linux 桌面与容器化部署手册](docs/linux-hermes-testing.md)
 - [跨平台微信机器人桥接与Hermes接入开发需求文档](跨平台微信机器人桥接与Hermes接入开发需求文档.md)
 - [跨平台微信桥接与Hermes接入开发设计文档](跨平台微信桥接与Hermes接入开发设计文档.md)

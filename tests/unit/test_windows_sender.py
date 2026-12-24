@@ -4,8 +4,6 @@ import ctypes
 import threading
 from pathlib import Path
 
-from fastapi.testclient import TestClient
-
 from windows_sender.backend import (
     DesktopState,
     DetachedFocusResult,
@@ -36,7 +34,7 @@ from windows_sender.backend import (
     _verify_title_with_uia_and_ocr,
     _with_com_thread,
 )
-from windows_sender.server import create_sender_app
+from windows_sender.executor import execute_windows_prepare, execute_windows_send
 
 
 class FakeDesktopBackend:
@@ -62,55 +60,49 @@ class FakeDesktopBackend:
         self.pasted_texts.append(text)
 
 
-def test_windows_sender_health_auth_and_send_ok() -> None:
+def test_windows_sender_send_ok() -> None:
     backend = FakeDesktopBackend()
-    app = create_sender_app(backend, api_token="win_secret")
-    with TestClient(app) as client:
-        h = client.get("/health")
-        assert h.status_code == 200
-        assert h.json()["status"] == "ok"
-
-        assert client.post("/send", json={"target": "Windows测试群", "text": "hi"}).status_code == 401
-
-        r = client.post(
-            "/send",
-            headers={"X-Sender-Token": "win_secret"},
-            json={"target": "Windows测试群", "text": "你好 Windows", "expectedWindowTitle": "Windows测试群"},
-        )
-        assert r.status_code == 200
-        assert r.json()["executed"] is True
-        assert backend.opened_targets == ["Windows测试群"]
-        assert backend.pasted_texts == ["你好 Windows"]
+    status, body = execute_windows_send(
+        backend,
+        target="Windows测试群",
+        text="你好 Windows",
+        expected_window_title="Windows测试群",
+    )
+    assert status == 200
+    assert body["executed"] is True
+    assert backend.opened_targets == ["Windows测试群"]
+    assert backend.pasted_texts == ["你好 Windows"]
 
 
 def test_windows_sender_blocks_locked_desktop_missing_window_and_title_mismatch() -> None:
     backend = FakeDesktopBackend()
-    app = create_sender_app(backend)
-    with TestClient(app) as client:
-        # 1. Locked desktop -> 409 DESKTOP_LOCKED, never pastes
-        backend.state = DesktopState(desktop_locked=True, interactive=False, wechat_running=False, detail="Locked")
-        r_lock = client.post("/send", json={"target": "Windows测试群", "text": "lock test"})
-        assert r_lock.status_code == 409
-        assert r_lock.json()["error_code"] == "DESKTOP_LOCKED"
-        assert backend.pasted_texts == []
 
-        # 2. Missing WeChat window -> 503 WECHAT_WINDOW_NOT_FOUND
-        backend.state = DesktopState(desktop_locked=False, interactive=True, wechat_running=False, detail="Default")
-        r_miss = client.post("/send", json={"target": "Windows测试群", "text": "missing test"})
-        assert r_miss.status_code == 503
-        assert r_miss.json()["error_code"] == "WECHAT_WINDOW_NOT_FOUND"
-        assert backend.pasted_texts == []
+    # 1. Locked desktop -> 409 DESKTOP_LOCKED, never pastes
+    backend.state = DesktopState(desktop_locked=True, interactive=False, wechat_running=False, detail="Locked")
+    s_lock, b_lock = execute_windows_send(backend, target="Windows测试群", text="lock test")
+    assert s_lock == 409
+    assert b_lock["error_code"] == "DESKTOP_LOCKED"
+    assert backend.pasted_texts == []
 
-        # 3. Window title mismatch -> 422 WINDOW_TITLE_MISMATCH, never pastes
-        backend.state = DesktopState(desktop_locked=False, interactive=True, wechat_running=True, detail="Default")
-        backend.active_title = "另一个群"
-        r_mis = client.post(
-            "/send",
-            json={"target": "Windows测试群", "text": "不能发错群", "expectedWindowTitle": "Windows测试群"},
-        )
-        assert r_mis.status_code == 422
-        assert r_mis.json()["error_code"] == "WINDOW_TITLE_MISMATCH"
-        assert backend.pasted_texts == []
+    # 2. Missing WeChat window -> 503 WECHAT_WINDOW_NOT_FOUND
+    backend.state = DesktopState(desktop_locked=False, interactive=True, wechat_running=False, detail="Default")
+    s_miss, b_miss = execute_windows_send(backend, target="Windows测试群", text="missing test")
+    assert s_miss == 503
+    assert b_miss["error_code"] == "WECHAT_WINDOW_NOT_FOUND"
+    assert backend.pasted_texts == []
+
+    # 3. Window title mismatch -> 422 WINDOW_TITLE_MISMATCH, never pastes
+    backend.state = DesktopState(desktop_locked=False, interactive=True, wechat_running=True, detail="Default")
+    backend.active_title = "另一个群"
+    s_mis, b_mis = execute_windows_send(
+        backend,
+        target="Windows测试群",
+        text="不能发错群",
+        expected_window_title="Windows测试群",
+    )
+    assert s_mis == 422
+    assert b_mis["error_code"] == "WINDOW_TITLE_MISMATCH"
+    assert backend.pasted_texts == []
 
 
 def test_com_thread_scope_initializes_and_cleans_up_on_success_exception_and_changed_mode() -> None:
@@ -241,27 +233,33 @@ def test_windows_header_title_verification_blocks_sidebar_searchbox_and_substrin
 
 def test_windows_sender_requires_expected_title_and_returns_unknown_on_post_paste_error() -> None:
     backend = FakeDesktopBackend()
-    app = create_sender_app(backend, require_expected_title=True)
-    with TestClient(app) as client:
-        # P1-8: missing expectedWindowTitle rejected with 400
-        r_req = client.post("/send", json={"target": "Windows测试群", "text": "未传标题"})
-        assert r_req.status_code == 400
-        assert r_req.json()["error_code"] == "EXPECTED_TITLE_REQUIRED"
-        assert backend.pasted_texts == []
 
-        # P0-6: post-paste error returns 500 with executed=None & UI_STATE_UNKNOWN
-        def _boom(_text: str) -> None:
-            raise RuntimeError("SendKeys interrupted after Ctrl+V")
+    # P1-8: missing expectedWindowTitle rejected with 400
+    s_req, b_req = execute_windows_send(
+        backend,
+        target="Windows测试群",
+        text="未传标题",
+        require_expected_title=True,
+    )
+    assert s_req == 400
+    assert b_req["error_code"] == "EXPECTED_TITLE_REQUIRED"
+    assert backend.pasted_texts == []
 
-        backend.paste_and_send_text = _boom  # type: ignore[method-assign]
-        r_unk = client.post(
-            "/send",
-            json={"target": "Windows测试群", "text": "粘贴中断", "expectedWindowTitle": "Windows测试群"},
-        )
-        assert r_unk.status_code == 500
-        body = r_unk.json()
-        assert body["executed"] is None
-        assert body["error_code"] == "UI_STATE_UNKNOWN"
+    # P0-6: post-paste error returns 500 with executed=None & UI_STATE_UNKNOWN
+    def _boom(_text: str) -> None:
+        raise RuntimeError("SendKeys interrupted after Ctrl+V")
+
+    backend.paste_and_send_text = _boom  # type: ignore[method-assign]
+    s_unk, body = execute_windows_send(
+        backend,
+        target="Windows测试群",
+        text="粘贴中断",
+        expected_window_title="Windows测试群",
+        require_expected_title=True,
+    )
+    assert s_unk == 500
+    assert body["executed"] is None
+    assert body["error_code"] == "UI_STATE_UNKNOWN"
 
 
 def test_win32_64bit_clipboard_prototypes_and_high_pointer_address() -> None:
@@ -418,25 +416,27 @@ def test_wechat42_qt_opaque_window_header_ocr_verification_and_fail_closed() -> 
             return self.verify_result
 
     db = _DetailBackend()
-    with TestClient(create_sender_app(db, require_expected_title=True)) as client:
-        assert client.get("/health").json()["strict_title_verification"] is True
-        r_fail = client.post(
-            "/send",
-            json={"target": "机器人测试", "text": "绝不粘贴", "expectedWindowTitle": "机器人测试"},
-        )
-        assert r_fail.status_code == 422
-        assert r_fail.json()["error_code"] == "WINDOW_TITLE_UNVERIFIABLE"
-        assert db.pasted_texts == []
+    s_fail, b_fail = execute_windows_send(
+        db,
+        target="机器人测试",
+        text="绝不粘贴",
+        expected_window_title="机器人测试",
+        require_expected_title=True,
+    )
+    assert s_fail == 422
+    assert b_fail["error_code"] == "WINDOW_TITLE_UNVERIFIABLE"
+    assert db.pasted_texts == []
 
     # Diagnostic opt-in bypass only when require_expected_title=False
-    with TestClient(create_sender_app(db, require_expected_title=False)) as client_diag:
-        assert client_diag.get("/health").json()["strict_title_verification"] is False
-        r_diag = client_diag.post(
-            "/send",
-            json={"target": "机器人测试", "text": "仅诊断", "expectedWindowTitle": "机器人测试"},
-        )
-        assert r_diag.status_code == 200
-        assert db.pasted_texts == ["仅诊断"]
+    s_diag, _ = execute_windows_send(
+        db,
+        target="机器人测试",
+        text="仅诊断",
+        expected_window_title="机器人测试",
+        require_expected_title=False,
+    )
+    assert s_diag == 200
+    assert db.pasted_texts == ["仅诊断"]
 
 
 def test_detached_window_discovery_enforces_wechat_process_ownership_and_exact_title() -> None:
@@ -553,50 +553,54 @@ def test_windows_sender_detached_first_fastpath_detached_only_and_session_restor
 
     # 1. Detached window open -> skips Ctrl+F search completely, waits for idle, restores desktop in finally
     b1 = _DetachedBackend({"机器人测试"})
-    with TestClient(create_sender_app(b1, require_expected_title=True, detached_only=False)) as client:
-        h = client.get("/health").json()
-        assert h["detached_chat_windows"] == ["机器人测试"]
-        assert h["detached_only"] is False
-        assert h["idle_threshold_ms"] == 1200
-
-        r = client.post(
-            "/send",
-            json={"target": "机器人测试", "text": "独立窗口直发", "expectedWindowTitle": "机器人测试"},
-        )
-        assert r.status_code == 200
-        body = r.json()
-        assert body["executed"] is True
-        assert body["route"] == "detached_window"
-        assert b1.opened_targets == []  # ZERO Ctrl+F search!
-        assert b1.pasted_texts == ["独立窗口直发"]
-        assert b1.events == ["wait_idle", "session_enter", "try_detached:机器人测试", "session_restore"]
+    assert b1.list_detached_chat_titles() == ["机器人测试"]
+    s1, body1 = execute_windows_send(
+        b1,
+        target="机器人测试",
+        text="独立窗口直发",
+        expected_window_title="机器人测试",
+        require_expected_title=True,
+        detached_only=False,
+    )
+    assert s1 == 200
+    assert body1["executed"] is True
+    assert body1["route"] == "detached_window"
+    assert b1.opened_targets == []  # ZERO Ctrl+F search!
+    assert b1.pasted_texts == ["独立窗口直发"]
+    assert b1.events == ["wait_idle", "session_enter", "try_detached:机器人测试", "session_restore"]
 
     # 2. detached_only=True with no detached window -> 422 DETACHED_WINDOW_NOT_FOUND, never searches or pastes, still restores
     b2 = _DetachedBackend(set())
-    with TestClient(create_sender_app(b2, require_expected_title=True, detached_only=True)) as client:
-        r = client.post(
-            "/send",
-            json={"target": "机器人测试", "text": "拒绝回退搜索", "expectedWindowTitle": "机器人测试"},
-        )
-        assert r.status_code == 422
-        assert r.json()["error_code"] == "DETACHED_WINDOW_NOT_FOUND"
-        assert b2.opened_targets == []
-        assert b2.pasted_texts == []
-        assert b2.events[-1] == "session_restore"
+    s2, body2 = execute_windows_send(
+        b2,
+        target="机器人测试",
+        text="拒绝回退搜索",
+        expected_window_title="机器人测试",
+        require_expected_title=True,
+        detached_only=True,
+    )
+    assert s2 == 422
+    assert body2["error_code"] == "DETACHED_WINDOW_NOT_FOUND"
+    assert b2.opened_targets == []
+    assert b2.pasted_texts == []
+    assert b2.events[-1] == "session_restore"
 
     # 3. detached_only=False with no detached window -> smoothly falls back to main window search
     b3 = _DetachedBackend(set())
     b3.active_title = "机器人测试"
-    with TestClient(create_sender_app(b3, require_expected_title=True, detached_only=False)) as client:
-        r = client.post(
-            "/send",
-            json={"target": "机器人测试", "text": "主窗口回退", "expectedWindowTitle": "机器人测试"},
-        )
-        assert r.status_code == 200
-        assert r.json()["route"] == "main_window_search"
-        assert b3.opened_targets == ["机器人测试"]
-        assert b3.pasted_texts == ["主窗口回退"]
-        assert b3.events[-1] == "session_restore"
+    s3, body3 = execute_windows_send(
+        b3,
+        target="机器人测试",
+        text="主窗口回退",
+        expected_window_title="机器人测试",
+        require_expected_title=True,
+        detached_only=False,
+    )
+    assert s3 == 200
+    assert body3["route"] == "main_window_search"
+    assert b3.opened_targets == ["机器人测试"]
+    assert b3.pasted_texts == ["主窗口回退"]
+    assert b3.events[-1] == "session_restore"
 
 
 def test_send_context_captures_and_restores_clipboard_focus_cursor_and_nested_com() -> None:
@@ -785,58 +789,60 @@ def test_boxed_ocr_parsing_prepare_endpoint_and_three_tier_routing() -> None:
 
     b = _ThreeTierBackend()
     b.active_title = "机器人测试"
-    with TestClient(create_sender_app(b, api_token="tok", require_expected_title=True)) as client:
-        # Unauthenticated /prepare rejected
-        assert client.post("/prepare", json={"targets": [{"target": "机器人测试"}]}).status_code == 401
 
-        # Tier 2 (main_window_direct): before /prepare, main window is ALREADY on 机器人测试 -> skips Ctrl+F!
-        r_direct = client.post(
-            "/send",
-            headers={"X-Sender-Token": "tok"},
-            json={"target": "机器人测试", "text": "主窗口直发", "expectedWindowTitle": "机器人测试"},
-        )
-        assert r_direct.status_code == 200
-        assert r_direct.json()["route"] == "main_window_direct"
-        assert b.opened_targets == []
-        assert b.focused_main_composer == 1
+    # Tier 2 (main_window_direct): before prepare, main window is ALREADY on 机器人测试 -> skips Ctrl+F!
+    s_direct, body_direct = execute_windows_send(
+        b,
+        target="机器人测试",
+        text="主窗口直发",
+        expected_window_title="机器人测试",
+        require_expected_title=True,
+    )
+    assert s_direct == 200
+    assert body_direct["route"] == "main_window_direct"
+    assert b.opened_targets == []
+    assert b.focused_main_composer == 1
 
-        # Tier 3 (main_window_search): main window on another chat -> falls back to Ctrl+F search
-        b.active_title = "别的群"
-        orig_search = b.search_and_open_chat
+    # Tier 3 (main_window_search): main window on another chat -> falls back to Ctrl+F search
+    b.active_title = "别的群"
+    orig_search = b.search_and_open_chat
 
-        def _search_switches(t: str) -> None:
-            orig_search(t)
-            b.active_title = t
+    def _search_switches(t: str) -> None:
+        orig_search(t)
+        b.active_title = t
 
-        b.search_and_open_chat = _search_switches  # type: ignore[method-assign]
-        r_search = client.post(
-            "/send",
-            headers={"X-Sender-Token": "tok"},
-            json={"target": "机器人测试", "text": "切群发送", "expectedWindowTitle": "机器人测试"},
-        )
-        assert r_search.status_code == 200
-        assert r_search.json()["route"] == "main_window_search"
-        assert b.opened_targets == ["机器人测试"]
+    b.search_and_open_chat = _search_switches  # type: ignore[method-assign]
+    s_search, body_search = execute_windows_send(
+        b,
+        target="机器人测试",
+        text="切群发送",
+        expected_window_title="机器人测试",
+        require_expected_title=True,
+    )
+    assert s_search == 200
+    assert body_search["route"] == "main_window_search"
+    assert b.opened_targets == ["机器人测试"]
 
-        # Automatic startup /prepare pops out detached window, then Tier 1 (detached_window) takes over
-        r_prep = client.post(
-            "/prepare",
-            headers={"X-Sender-Token": "tok"},
-            json={"targets": [{"target": "机器人测试", "expectedWindowTitle": "机器人测试"}]},
-        )
-        assert r_prep.status_code == 200
-        assert r_prep.json()["prepared"] is True
-        assert r_prep.json()["results"][0]["route"] == "detached_created"
+    # Automatic startup prepare pops out detached window, then Tier 1 (detached_window) takes over
+    s_prep, body_prep = execute_windows_prepare(
+        b,
+        [{"target": "机器人测试", "expectedWindowTitle": "机器人测试"}],
+    )
+    assert s_prep == 200
+    assert body_prep["prepared"] is True
+    assert body_prep["results"][0]["route"] == "detached_created"
 
-        r_det = client.post(
-            "/send",
-            headers={"X-Sender-Token": "tok"},
-            json={"target": "机器人测试", "text": "独立窗口发送", "expectedWindowTitle": "机器人测试"},
-        )
-        assert r_det.status_code == 200
-        assert r_det.json()["route"] == "detached_window"
-        assert b.opened_targets == ["机器人测试"]  # no additional Ctrl+F
-        assert b.sessions_restored == 4
+    s_det, body_det = execute_windows_send(
+        b,
+        target="机器人测试",
+        text="独立窗口发送",
+        expected_window_title="机器人测试",
+        require_expected_title=True,
+    )
+    assert s_det == 200
+    assert body_det["route"] == "detached_window"
+    assert b.opened_targets == ["机器人测试"]  # no additional Ctrl+F
+    assert b.sessions_restored == 4
 
 
 def test_bring_hwnd_to_foreground_attach_thread_input_and_explicit_failure() -> None:
@@ -962,21 +968,22 @@ def test_detached_foreground_failure_aborts_before_title_verify_and_pins_hwnd() 
             return True
 
     b_fail = _DetachedFgFailBackend()
-    with TestClient(create_sender_app(b_fail, require_expected_title=True)) as client:
-        r = client.post(
-            "/send",
-            json={"target": "机器人测试", "text": "不应发送", "expectedWindowTitle": "机器人测试"},
-        )
-        assert r.status_code == 503
-        body = r.json()
-        assert body["executed"] is False
-        assert body["route"] == "detached_window"
-        assert body["error_code"] == "WECHAT_FOREGROUND_FAILED"
-        assert "AttachThreadInput" in body["detail"]
-        assert b_fail.title_verify_called == 0
-        assert b_fail.composer_focus_called == 0
-        assert b_fail.opened_targets == []
-        assert b_fail.pasted_texts == []
+    s_fail, body = execute_windows_send(
+        b_fail,
+        target="机器人测试",
+        text="不应发送",
+        expected_window_title="机器人测试",
+        require_expected_title=True,
+    )
+    assert s_fail == 503
+    assert body["executed"] is False
+    assert body["route"] == "detached_window"
+    assert body["error_code"] == "WECHAT_FOREGROUND_FAILED"
+    assert "AttachThreadInput" in body["detail"]
+    assert b_fail.title_verify_called == 0
+    assert b_fail.composer_focus_called == 0
+    assert b_fail.opened_targets == []
+    assert b_fail.pasted_texts == []
 
     # 2. Detached window keeps the EXACT SAME pinned HWND across focus -> title verify -> composer -> paste
     class _PinnedHwndBackend(FakeDesktopBackend):
@@ -1008,27 +1015,31 @@ def test_detached_foreground_failure_aborts_before_title_verify_and_pins_hwnd() 
             self.pasted_texts.append(text)
 
     b_pin = _PinnedHwndBackend()
-    with TestClient(create_sender_app(b_pin, require_expected_title=True)) as client:
-        r_ok = client.post(
-            "/send",
-            json={"target": "机器人测试", "text": "上海明天晴 18-24°C", "expectedWindowTitle": "机器人测试"},
-        )
-        assert r_ok.status_code == 200
-        assert r_ok.json()["route"] == "detached_window"
-        assert b_pin.trace == [("focus", 8888), ("verify", 8888), ("composer", 8888), ("paste", 8888)]
-        assert b_pin.pasted_texts == ["上海明天晴 18-24°C"]
+    s_ok, body_ok = execute_windows_send(
+        b_pin,
+        target="机器人测试",
+        text="上海明天晴 18-24°C",
+        expected_window_title="机器人测试",
+        require_expected_title=True,
+    )
+    assert s_ok == 200
+    assert body_ok["route"] == "detached_window"
+    assert b_pin.trace == [("focus", 8888), ("verify", 8888), ("composer", 8888), ("paste", 8888)]
+    assert b_pin.pasted_texts == ["上海明天晴 18-24°C"]
 
     # 3. PrePasteGuardError (focus lost right before Ctrl+V) returns 422 executed=False (NOT 500 UI_STATE_UNKNOWN)
     b_lost = _PinnedHwndBackend(lose_focus_before_paste=True)
-    with TestClient(create_sender_app(b_lost, require_expected_title=True)) as client:
-        r_lost = client.post(
-            "/send",
-            json={"target": "机器人测试", "text": "焦点丢失", "expectedWindowTitle": "机器人测试"},
-        )
-        assert r_lost.status_code == 422
-        assert r_lost.json()["executed"] is False
-        assert r_lost.json()["error_code"] == "WECHAT_NOT_FOREGROUND"
-        assert b_lost.pasted_texts == []
+    s_lost, body_lost = execute_windows_send(
+        b_lost,
+        target="机器人测试",
+        text="焦点丢失",
+        expected_window_title="机器人测试",
+        require_expected_title=True,
+    )
+    assert s_lost == 422
+    assert body_lost["executed"] is False
+    assert body_lost["error_code"] == "WECHAT_NOT_FOREGROUND"
+    assert b_lost.pasted_texts == []
 
 
 def test_verify_title_rejects_zero_or_mismatched_foreground_without_running_ocr() -> None:

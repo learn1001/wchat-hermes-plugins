@@ -1,4 +1,4 @@
-"""Shared synchronous Windows UI send & prepare executors (used both in-process by Bridge Core and standalone HTTP)."""
+"""Synchronous Windows UI send & prepare executors hosted in-process by Bridge Core."""
 
 from __future__ import annotations
 

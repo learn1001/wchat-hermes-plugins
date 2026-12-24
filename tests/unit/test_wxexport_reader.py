@@ -7,9 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 
-from wxexport_reader.__main__ import main as reader_main
 from wxexport_reader.backend import LiveWxExportBackend
 from wxexport_reader.models import ReaderConfig, ReaderHealth
 from wxexport_reader.parser import (
@@ -21,7 +19,6 @@ from wxexport_reader.parser import (
     strip_group_sender_prefix,
     wxid_matches,
 )
-from wxexport_reader.server import create_reader_app
 
 
 def _encode_varint(n: int) -> bytes:
@@ -183,39 +180,33 @@ def test_parser_wxid_suffix_and_message_helpers() -> None:
     assert parse_chatroom_ext_buffer(ext) == {"wxid_a": "群名A", "wxid_b": "群名B"}
 
 
-def test_wxexport_reader_http_contract_and_degraded_state(tmp_path: Path) -> None:
+def test_wxexport_reader_backend_contract_and_degraded_state(tmp_path: Path) -> None:
     plain_root = tmp_path / "plain4"
     create_synthetic_plain4(plain_root)
     backend = _StaticPlainBackend(plain_root, account_wxid="wxid_bot_demo_c3f4")
-    app = create_reader_app(backend)
 
-    with TestClient(app) as client:
-        # 1. /health
-        h = client.get("/health").json()
+    try:
+        # 1. health()
+        h = backend.health().to_dict()
         assert h["status"] == "ok"
         assert h["database_ready"] is True
         assert h["wxid"] == "wxid_bot_demo_c3f4"
         assert h["self_wxid"] == "wxid_bot_demo"
         assert h["client_version"] == "4.2.1.57"
 
-        # 2. /api/v1/session
-        rs = client.get("/api/v1/session", params={"format": "json", "limit": 10})
-        assert rs.status_code == 200
-        items = rs.json()["items"]
+        # 2. list_sessions()
+        items = backend.list_sessions(limit=10)
         assert len(items) == 2
         assert items[0]["userName"] == "555666@chatroom"
         assert items[0]["nickName"] == "测试研发群"
         assert items[0]["nTime"] == 1766456078
 
-        # 3. /api/v1/contact
-        rc = client.get("/api/v1/contact", params={"format": "json", "keyword": "Alice"})
-        assert rc.status_code == 200
-        assert rc.json()["items"][0]["userName"] == "wxid_alice_demo"
+        # 3. list_contacts()
+        contacts = backend.list_contacts(keyword="Alice")
+        assert contacts[0]["userName"] == "wxid_alice_demo"
 
-        # 4. /api/v1/chatroom with protobuf ext_buffer groupNickname & isSelf suffix match
-        rr = client.get("/api/v1/chatroom", params={"format": "json", "keyword": "555666@chatroom"})
-        assert rr.status_code == 200
-        rooms = rr.json()["items"]
+        # 4. get_chatroom() with protobuf ext_buffer groupNickname & isSelf suffix match
+        rooms = backend.get_chatroom(keyword="555666@chatroom")
         assert len(rooms) == 1
         users_by_id = {u["userName"]: u for u in rooms[0]["users"]}
         assert users_by_id["wxid_bot_demo"]["groupNickname"] == "小赫机器人"
@@ -223,10 +214,8 @@ def test_wxexport_reader_http_contract_and_degraded_state(tmp_path: Path) -> Non
         assert users_by_id["wxid_alice_demo"]["groupNickname"] == "群内Alice"
         assert users_by_id["wxid_alice_demo"]["isSelf"] is False
 
-        # 5. /api/v1/chatlog
-        rm = client.get("/api/v1/chatlog", params={"talker": "555666@chatroom", "limit": 10, "format": "json"})
-        assert rm.status_code == 200
-        msgs = rm.json()["items"]
+        # 5. get_chatlog()
+        msgs = backend.get_chatlog("555666@chatroom", limit=10)
         assert [m["id"] for m in msgs] == ["svr_101", "svr_102", "svr_103", "svr_104"]
         assert msgs[0]["sender"] == "wxid_alice_demo"
         assert msgs[0]["senderName"] == "群内Alice"
@@ -239,16 +228,19 @@ def test_wxexport_reader_http_contract_and_degraded_state(tmp_path: Path) -> Non
         assert msgs[3]["type"] == 10002
         assert "撤回" in msgs[3]["content"]
 
-        # 6. Degraded failure mode reports readable error in /health and 503 on API endpoints
+        # 6. Degraded failure mode reports readable error in health() and raises on read methods
         backend.ready = False
-        hd = client.get("/health").json()
+        hd = backend.health().to_dict()
         assert hd["status"] == "degraded"
         assert hd["database_ready"] is False
         assert hd["error_code"] == "KEY_CAPTURE_FAILED"
-        assert client.get("/api/v1/session").status_code == 503
+        with pytest.raises(RuntimeError, match="KEY_CAPTURE_FAILED"):
+            backend.list_sessions()
+    finally:
+        backend.close()
 
 
-def test_wal_fingerprint_invalidation_error_classification_and_loopback_guard(tmp_path: Path, monkeypatch) -> None:
+def test_wal_fingerprint_invalidation_error_classification_and_waiting_state(tmp_path: Path, monkeypatch) -> None:
     # WAL change detection & marker invalidation without modifying original files
     account_root = tmp_path / "xwechat_files" / "wxid_demo_c3f4"
     msg_dir = account_root / "db_storage" / "message"
@@ -322,8 +314,3 @@ def test_wal_fingerprint_invalidation_error_classification_and_loopback_guard(tm
     assert h_wait.database_ready is False
     assert h_wait.error_code == "WECHAT_PROCESS_NOT_FOUND"
     waiting_backend.close()
-
-    # Security: refuse non-loopback host bind
-    monkeypatch.setenv("WXEXPORT_READER_HOST", "0.0.0.0")
-    with pytest.raises(RuntimeError, match="loopback"):
-        reader_main()

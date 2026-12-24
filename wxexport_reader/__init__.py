@@ -1,1 +1,1 @@
-"""Local Windows WeChat read-only HTTP adapter backed by wxexport."""
+"""Embedded Windows WeChat read-only backend powered by wxexport, hosted in-process by Bridge Core."""
