@@ -55,12 +55,13 @@ class ReaderConfig:
 
 @dataclass(frozen=True)
 class ReaderHealth:
-    """Health snapshot exposed by GET /health."""
+    """Health snapshot exposed by wxexport backend / GET /health."""
 
-    status: str  # "ok" | "degraded"
+    status: str  # "ok" | "waiting" | "degraded"
     wxid: str = ""
     self_wxid: str = ""
     client_version: str = ""
+    wechat_running: bool = False
     database_ready: bool = False
     last_scan_at: Optional[str] = None
     error_code: Optional[str] = None
@@ -71,6 +72,7 @@ class ReaderHealth:
             "status": self.status,
             "wxid": self.wxid,
             "client_version": self.client_version,
+            "wechat_running": self.wechat_running,
             "database_ready": self.database_ready,
             "last_scan_at": self.last_scan_at,
         }

@@ -181,15 +181,13 @@ def test_win_stack_ps1_avoids_powershell_automatic_args_param() -> None:
     content = ps1.read_text(encoding="utf-8")
     assert "function Start-Bg([string]$Name, [string[]]$PythonArgs)" in content
     assert "[string[]]$Args)" not in content
-    assert "[string]$ReadBackend" in content
-    assert "[string]$ChatlogExe" in content
-    assert "function Find-WxExportReader" in content
-    assert '"wxexport"' in content
-    assert "wxexport_reader" in content
-    assert "5035" in content
-    assert "/api/v1/session?format=json&limit=200" in content
+    assert 'Start-Bg "bridge_core"' in content
+    assert "/v1/admin/discover-sessions" in content
+    assert "waiting_for_wechat" in content or "waiting automatically for WeChat" in content
     assert "WeFlow" not in content
     assert "weflow" not in content.lower()
+    assert "ChatlogExe" not in content
+    assert "ReadBackend" not in content
 
 
 def test_windows_header_title_verification_blocks_sidebar_searchbox_and_substring() -> None:

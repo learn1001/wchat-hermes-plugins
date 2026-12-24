@@ -1,6 +1,8 @@
 ﻿<#
 .SYNOPSIS
-Windows WeChat Bridge + Hermes operational helper script.
+Windows WeChat Bridge + Hermes single-process operational helper script.
+Bridge Core hosts both embedded wxexport reader and Win32/UIA sender in ONE process (127.0.0.1:18790)
+and automatically waits for WeChat (Weixin.exe) whenever WeChat is not yet running or restarts.
 #>
 param(
     [Parameter(Position = 0)]
@@ -10,10 +12,7 @@ param(
     [string]$Arg1 = "",
     [Parameter(Position = 2)]
     [string]$Arg2 = "",
-    [string]$Profile = "",
-    [ValidateSet("", "wxexport", "chatlog")]
-    [string]$ReadBackend = "",
-    [string]$ChatlogExe = ""
+    [string]$Profile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,23 +47,10 @@ function Import-DotEnv([string]$Path) {
     }
 }
 
-function Find-ChatlogExe {
-    $candidates = @()
-    if ($ChatlogExe) { $candidates += $ChatlogExe }
-    if ($env:CHATLOG_EXE) { $candidates += $env:CHATLOG_EXE }
-    $cmd = Get-Command "chatlog" -ErrorAction SilentlyContinue
-    if ($cmd) { $candidates += $cmd.Source }
-    $candidates += (Join-Path $BuildDir "tools\chatlog.exe")
-    foreach ($c in $candidates) {
-        if ($c -and (Test-Path $c)) { return $c }
-    }
-    return ""
-}
-
-function Find-WxExportReader {
+function Find-WxExport {
     $py = Get-VenvPython
     try {
-        & $py -c "import wxexport, wxexport_reader" 2>$null
+        & $py -c "import wxexport, wxexport_reader, windows_sender" 2>$null
         return ($LASTEXITCODE -eq 0)
     } catch {
         return $false
@@ -80,11 +66,15 @@ function Test-PortListening([int]$Port) {
 }
 
 function Cmd-Doctor {
-    Write-Host "=== Windows Stack Doctor ==="
+    Write-Host "=== Windows Stack Doctor (Single-Process Bridge Core) ==="
     $py = Get-VenvPython
     Write-Host "[INFO] Python: $py"
     $wc = Get-Process -Name "WeChat", "Weixin" -ErrorAction SilentlyContinue
-    if ($wc) { Write-Host "[OK] WeChat process running" } else { Write-Host "[WARN] WeChat process not detected" }
+    if ($wc) {
+        Write-Host "[OK] WeChat process running"
+    } else {
+        Write-Host "[INFO] WeChat process not detected (Bridge Core can still start and will wait automatically until WeChat logs in)"
+    }
     if (Test-Path (Join-Path $WchatRoot ".env")) {
         Write-Host "[OK] wchat .env exists"
         Import-DotEnv (Join-Path $WchatRoot ".env")
@@ -109,31 +99,17 @@ function Cmd-Doctor {
         Write-Host "[WARN] Python dependency probe failed: $_"
     }
 
-    $wxExportOk = Find-WxExportReader
-    if ($wxExportOk) {
-        Write-Host "[OK] wxexport_reader ready (python -m wxexport_reader)"
+    if (Find-WxExport) {
+        Write-Host "[OK] Embedded wxexport + Win32/UIA modules ready (single-process Bridge Core)"
     } else {
         Write-Host "[WARN] wxexport not installed in venv yet (install via: uv pip install --python .venv\Scripts\python.exe -e `".[windows-wxexport]`")"
     }
-    $clExe = Find-ChatlogExe
-    if ($clExe) { Write-Host "[OK] chatlog executable found (optional): $clExe" } else { Write-Host "[INFO] chatlog.exe not detected (optional; only needed if using -ReadBackend chatlog)" }
 
-    $ports = @(
-        @{ Port = 5035; Label = "wxexport_reader HTTP read backend" },
-        @{ Port = 5030; Label = "chatlog HTTP read backend (optional)" },
-        @{ Port = 5034; Label = "windows_sender UIA write service" },
-        @{ Port = 18790; Label = "Bridge Core" }
-    )
-    $readUp = $false
-    foreach ($p in $ports) {
-        $listening = Test-PortListening $p.Port
-        $tag = if ($listening) { "[OK] listening" } else { "[INFO] not listening" }
-        Write-Host ("    port {0,-5} ({1}): {2}" -f $p.Port, $p.Label, $tag)
-        if ($listening -and ($p.Port -in 5035, 5030)) { $readUp = $true }
-    }
-    if (-not $readUp) {
-        Write-Host "[INFO] No read backend listening yet on 5035 (wxexport_reader) or 5030 (chatlog)."
-        Write-Host "       Start the full stack with: .\scripts\win_stack.ps1 start"
+    $listening = Test-PortListening 18790
+    $tag = if ($listening) { "[OK] listening" } else { "[INFO] not listening" }
+    Write-Host ("    port {0,-5} (Bridge Core — embedded reader + sender): {1}" -f 18790, $tag)
+    if (-not $listening) {
+        Write-Host "[INFO] Start the single-process Windows Bridge Core with: .\scripts\win_stack.ps1 start"
     }
 }
 
@@ -174,53 +150,22 @@ switch ($Command) {
             throw "BRIDGE_API_TOKEN must be configured in .env before starting Bridge Core in Windows mode."
         }
         [Environment]::SetEnvironmentVariable("WCHAT_BRIDGE_CONFIG", (Join-Path $WchatRoot "config\bridge.windows.yaml"), "Process")
-        $effectiveBackend = if ($ReadBackend) { $ReadBackend } elseif ($env:WCHAT_WINDOWS_READ_BACKEND) { $env:WCHAT_WINDOWS_READ_BACKEND } else { "wxexport" }
-        if ($ReadBackend) {
-            [Environment]::SetEnvironmentVariable("WCHAT_WINDOWS_READ_BACKEND", $ReadBackend, "Process")
+
+        # Clean up any legacy separate reader/sender pids from older multi-process runs
+        foreach ($legacy in @("wxexport_reader", "windows_sender", "chatlog")) {
+            $legacyPid = Join-Path $PidDir "$legacy.pid"
+            if (Test-Path $legacyPid) { Stop-Bg $legacy }
         }
 
-        if ($effectiveBackend -eq "wxexport" -and -not (Test-PortListening 5035)) {
-            if (Find-WxExportReader) {
-                Start-Bg "wxexport_reader" @("-m", "wxexport_reader")
-                Write-Host "[wxexport_reader] waiting for initial key capture & DB decrypt (up to 30s)..."
-                $wxUrl = if ($env:WXEXPORT_HTTP_URL) { $env:WXEXPORT_HTTP_URL.TrimEnd("/") } else { "http://127.0.0.1:5035" }
-                for ($i = 0; $i -lt 30; $i++) {
-                    Start-Sleep -Seconds 1
-                    try {
-                        $rh = Invoke-RestMethod -Uri "$wxUrl/health" -TimeoutSec 25
-                        Write-Host "[wxexport_reader] health: $($rh | ConvertTo-Json -Compress)"
-                        break
-                    } catch {
-                        # Still starting up
-                    }
-                }
-            } else {
-                Write-Host "[WARN] wxexport mode selected but wxexport is not installed in venv. Run: uv pip install --python .venv\Scripts\python.exe -e `".[windows-wxexport]`""
-            }
-        } elseif ($effectiveBackend -eq "chatlog" -and -not (Test-PortListening 5030)) {
-            $clExe = Find-ChatlogExe
-            if ($clExe) {
-                $clPidFile = Join-Path $PidDir "chatlog.pid"
-                $clOut = Join-Path $LogDir "chatlog.out.log"
-                $clErr = Join-Path $LogDir "chatlog.err.log"
-                $clProc = Start-Process -FilePath $clExe -ArgumentList @("server") -WorkingDirectory $WchatRoot -RedirectStandardOutput $clOut -RedirectStandardError $clErr -PassThru -WindowStyle Hidden
-                Set-Content -Path $clPidFile -Value $clProc.Id
-                Write-Host "[chatlog] started server (pid $($clProc.Id))"
-            } else {
-                Write-Host "[WARN] chatlog mode selected but port 5030 is not listening and chatlog.exe was not found."
-            }
-        }
-
-        Start-Bg "windows_sender" @("-m", "windows_sender")
         Start-Bg "bridge_core" @("-m", "bridge_core")
         $health = $null
-        for ($i = 0; $i -lt 20; $i++) {
+        for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Milliseconds 500
             try {
-                $health = Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/health" -TimeoutSec 5
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/health" -TimeoutSec 20
                 break
             } catch {
-                # Wait for Bridge Core startup
+                # Bridge Core still initializing
             }
         }
         if (-not $health) {
@@ -228,41 +173,36 @@ switch ($Command) {
         }
         $health | ConvertTo-Json -Compress
         if (-not $health.online) {
-            Write-Host "[WARN] Bridge Core and windows_sender are running, but read backend ($effectiveBackend) is NOT online (online=false). Check http://127.0.0.1:5035/health or logs\stack\wxexport_reader.err.log."
+            Write-Host "[INFO] Bridge Core is running (state=$($health.state)) — waiting automatically for WeChat (Weixin.exe) to start and log in."
         }
     }
     "stop" {
         Stop-Bg "bridge_core"
-        Stop-Bg "windows_sender"
-        Stop-Bg "wxexport_reader"
-        Stop-Bg "chatlog"
+        # Also stop any legacy helper processes if left behind
+        foreach ($legacy in @("windows_sender", "wxexport_reader", "chatlog")) {
+            if (Test-Path (Join-Path $PidDir "$legacy.pid")) { Stop-Bg $legacy }
+        }
     }
     "status" {
-        foreach ($url in @("http://127.0.0.1:5035/health", "http://127.0.0.1:5030/api/v1/session?limit=1&format=json", "http://127.0.0.1:5034/health", "http://127.0.0.1:18790/v1/health")) {
-            try {
-                $r = Invoke-RestMethod -Uri $url -TimeoutSec 3
-                Write-Host "$url => $($r | ConvertTo-Json -Compress)"
-            } catch {
-                Write-Host "$url => unreachable"
-            }
+        try {
+            $r = Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/health" -TimeoutSec 5
+            Write-Host "http://127.0.0.1:18790/v1/health => $($r | ConvertTo-Json -Compress)"
+        } catch {
+            Write-Host "http://127.0.0.1:18790/v1/health => unreachable"
         }
     }
     "discover-groups" {
         Import-DotEnv (Join-Path $WchatRoot ".env")
-        $effectiveBackend = if ($ReadBackend) { $ReadBackend } elseif ($env:WCHAT_WINDOWS_READ_BACKEND) { $env:WCHAT_WINDOWS_READ_BACKEND } else { "wxexport" }
-        $baseUrl = if ($effectiveBackend -eq "chatlog") {
-            if ($env:CHATLOG_HTTP_URL) { $env:CHATLOG_HTTP_URL.TrimEnd("/") } else { "http://127.0.0.1:5030" }
-        } else {
-            if ($env:WXEXPORT_HTTP_URL) { $env:WXEXPORT_HTTP_URL.TrimEnd("/") } else { "http://127.0.0.1:5035" }
-        }
-        $res = Invoke-RestMethod -Uri "$baseUrl/api/v1/session?format=json&limit=200" -TimeoutSec 15
-        $items = if ($res.items) { $res.items } else { $res }
+        $headers = @{}
+        if ($env:BRIDGE_API_TOKEN) { $headers["X-Bridge-Token"] = $env:BRIDGE_API_TOKEN }
+        $res = Invoke-RestMethod -Uri "http://127.0.0.1:18790/v1/admin/discover-sessions?limit=200" -Headers $headers -TimeoutSec 20
+        $items = if ($res.sessions) { $res.sessions } else { @() }
         $items |
             Where-Object {
-                ($_.userName -like "*@chatroom") -and
-                ($Arg1 -eq "" -or $_.userName -like "*$Arg1*" -or $_.nickName -like "*$Arg1*")
+                ($_.username -like "*@chatroom") -and
+                ($Arg1 -eq "" -or $_.username -like "*$Arg1*" -or $_.displayName -like "*$Arg1*")
             } |
-            Select-Object @{ Name = "session_id"; Expression = { $_.userName } }, @{ Name = "display_name"; Expression = { $_.nickName } } |
+            Select-Object @{ Name = "session_id"; Expression = { $_.username } }, @{ Name = "display_name"; Expression = { $_.displayName } } |
             Format-Table -AutoSize
     }
     "test-send" {

@@ -648,3 +648,57 @@ async def test_adapter_ack_timeout_records_assistant_context_and_disables_ledger
 
     await gate.aclose()
     await b_client.aclose()
+
+
+async def test_adapter_refreshes_metadata_when_bridge_reports_wechat_online() -> None:
+    import asyncio
+
+    refreshes = {"members": 0}
+    wechat_online = {"ready": False}
+    done_evt = asyncio.Event()
+
+    class _StatusChangeClient:
+        async def health(self) -> dict[str, Any]:
+            return {"status": "ok", "online": wechat_online["ready"], "max_event_seq": 0}
+
+        async def get_account(self) -> dict[str, Any]:
+            return {"wxid": "wxid_bot", "display_name": "Hermes助手", "aliases": []}
+
+        async def list_sessions(self, keyword: str = "", limit: int = 100) -> list[dict[str, Any]]:
+            return [{"session_id": "5480@chatroom", "chat_type": "group", "display_name": "机器人测试"}]
+
+        async def get_group_members(self, session_id: str) -> list[dict[str, Any]]:
+            refreshes["members"] += 1
+            if not wechat_online["ready"]:
+                raise RuntimeError("WeChat not started yet")
+            return [{"userName": "wxid_bot", "groupNickname": "Tim", "isSelf": True}]
+
+        async def get_messages(self, session_id: str, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+            return []
+
+        async def iter_events(self, after_seq: int = -1, *, on_connected=None):
+            if on_connected:
+                on_connected()
+            wechat_online["ready"] = True
+            yield {
+                "seq": 1,
+                "event_type": "status_change",
+                "payload": {"online": True, "state": "ready", "wechat_running": True},
+            }
+            done_evt.set()
+            await asyncio.sleep(5)
+
+        async def aclose(self) -> None:
+            return None
+
+    gate = GroupIntentGate(typesafe_client=TypeSafeIntentClient(api_key="k", transport=httpx.MockTransport(lambda _r: httpx.Response(503))))
+    adapter = WeixinBridgeAdapter(PlatformConfig(), bridge_client=_StatusChangeClient(), intent_gate=gate)
+    assert await adapter.connect() is True
+    # Initially group nickname could not be resolved because WeChat was not running yet
+    assert adapter._group_bot_names == {}
+    await asyncio.wait_for(done_evt.wait(), timeout=2.0)
+    await asyncio.sleep(0.05)
+    # After Bridge Core publishes status_change(online=True), adapter auto-refreshes and learns group nickname 'Tim'
+    assert adapter._group_bot_names.get("5480@chatroom") == ["Tim"]
+    assert refreshes["members"] >= 2
+    await adapter.disconnect()

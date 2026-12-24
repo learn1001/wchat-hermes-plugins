@@ -1,0 +1,25 @@
+# Containerized Linux WeChat (linuxserver/weixin with Selkies Web UI for remote QR login)
+# Usage:
+#   docker compose -f docker/docker-compose.linux.yml up -d
+# Then open https://localhost:3001 (or http://localhost:3000) to scan QR and log in.
+# Persistent WeChat 4.x files are stored under ./data/linux-weixin/Documents/xwechat_files.
+
+services:
+  weixin:
+    image: lscr.io/linuxserver/weixin:latest
+    container_name: wchat-weixin-linux
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Asia/Shanghai
+      - LC_ALL=zh_CN.UTF-8
+      # Set CUSTOM_USER / PASSWORD if exposing the Selkies web UI beyond localhost
+    volumes:
+      - ../data/linux-weixin:/config
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:3001:3001"
+    shm_size: "2gb"
+    restart: unless-stopped

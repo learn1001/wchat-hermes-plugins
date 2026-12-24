@@ -11,7 +11,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from typing import Any, Callable, Optional, Protocol
 
 from wxexport_reader.models import ReaderConfig, ReaderHealth
 from wxexport_reader.parser import PlainSQLiteReader, strip_account_suffix
@@ -46,21 +46,58 @@ class WxExportBackend(Protocol):
 class LiveWxExportBackend:
     """Delegates discovery, key capture, and SQLCipher+WAL decryption to ``wxexport``."""
 
-    def __init__(self, config: ReaderConfig) -> None:
+    def __init__(
+        self,
+        config: ReaderConfig,
+        *,
+        process_pids_fn: Optional[Callable[[], list[int]]] = None,
+        require_wechat_process: bool = True,
+    ) -> None:
         self.config = config
+        self._process_pids_fn = process_pids_fn
+        self._require_wechat_process = require_wechat_process
         self._lock = threading.RLock()
         self._reader: Optional[PlainSQLiteReader] = None
         self._account: Any = None
         self._keys: dict[str, dict[str, Any]] = {}
         self._plain_root: Optional[Path] = None
         self._last_fp: dict[str, tuple[int, int, Optional[int], Optional[int]]] = {}
+        self._last_wechat_pids: tuple[int, ...] = ()
+        self._last_logged_state: tuple[str, Optional[str]] = ("", None)
         self._last_refresh_mono: float = 0.0
         self._last_health = ReaderHealth(
-            status="degraded",
+            status="waiting",
+            wechat_running=False,
             database_ready=False,
             error_code="NOT_INITIALIZED",
-            detail="wxexport_reader has not scanned yet",
+            detail="Waiting for initial WeChat process check",
         )
+
+    def _find_wechat_pids(self) -> tuple[int, ...]:
+        if callable(self._process_pids_fn):
+            try:
+                return tuple(sorted(int(p) for p in self._process_pids_fn() if int(p) > 0))
+            except Exception:
+                return ()
+        try:
+            from wxexport.key.memory4 import find_pids
+
+            found = find_pids(("Weixin.exe", "WeChat.exe"))
+            return tuple(sorted(int(p) for p in (found or []) if int(p) > 0))
+        except Exception:
+            return ()
+
+    def _log_state_transition(self, status: str, error_code: Optional[str], message: str) -> None:
+        sig = (status, error_code)
+        if sig == self._last_logged_state:
+            return
+        self._last_logged_state = sig
+        if status == "ok":
+            logger.info("wxexport backend ready: %s", message)
+        elif status == "waiting":
+            logger.info("wxexport backend waiting (%s): %s", error_code or "WAITING", message)
+        else:
+            logger.warning("wxexport backend degraded (%s): %s", error_code or "DEGRADED", message)
 
     def _ensure_cache_dir(self) -> Path:
         cache_dir = self.config.cache_dir
@@ -266,17 +303,42 @@ class LiveWxExportBackend:
                 return self._last_health
             self._last_refresh_mono = now_mono
 
+            wechat_pids: tuple[int, ...] = ()
+            if self._require_wechat_process:
+                wechat_pids = self._find_wechat_pids()
+                if not wechat_pids:
+                    self._close_reader_unlocked()
+                    self._last_wechat_pids = ()
+                    detail = "Waiting for WeChat process (Weixin.exe) to start and log in"
+                    self._log_state_transition("waiting", "WECHAT_PROCESS_NOT_FOUND", detail)
+                    self._last_health = ReaderHealth(
+                        status="waiting",
+                        wxid=getattr(self._account, "wxid", "") or (self.config.account or ""),
+                        client_version=str(getattr(self._account, "client_version", "") or ""),
+                        wechat_running=False,
+                        database_ready=False,
+                        last_scan_at=_now_iso(),
+                        error_code="WECHAT_PROCESS_NOT_FOUND",
+                        detail=detail,
+                    )
+                    return self._last_health
+
+            pid_restarted = bool(self._last_wechat_pids and wechat_pids and wechat_pids != self._last_wechat_pids)
+
             try:
                 from wxexport.config import Settings, default_wechat_root
                 from wxexport.ops.pipeline import _auto_logged_in4, decrypt_all4
                 from wxexport.source.discovery import discover, pick_account
             except ImportError as exc:
+                detail = f"wxexport package is not installed: {exc}"
+                self._log_state_transition("degraded", "WXEXPORT_NOT_INSTALLED", detail)
                 self._last_health = ReaderHealth(
                     status="degraded",
+                    wechat_running=bool(wechat_pids),
                     database_ready=False,
                     last_scan_at=_now_iso(),
                     error_code="WXEXPORT_NOT_INSTALLED",
-                    detail=f"wxexport package is not installed: {exc}",
+                    detail=detail,
                 )
                 return self._last_health
 
@@ -319,7 +381,7 @@ class LiveWxExportBackend:
 
                 if account.version != "4.x":
                     raise RuntimeError(
-                        f"Account {account.wxid} uses WeChat {account.version}; wxexport_reader currently targets 4.x DBs"
+                        f"Account {account.wxid} uses WeChat {account.version}; wxexport backend targets 4.x DBs"
                     )
 
                 account_changed = self._account is None or self._account.root != account.root
@@ -334,7 +396,7 @@ class LiveWxExportBackend:
                     if self._last_fp.get(rel) != fp
                 }
 
-                need_decrypt = force or account_changed or self._reader is None or bool(changed_rels)
+                need_decrypt = force or account_changed or pid_restarted or self._reader is None or bool(changed_rels)
                 if need_decrypt:
                     # Must release plain SQLite handles BEFORE overwriting files on Windows (WinError 32).
                     self._close_reader_unlocked()
@@ -342,7 +404,7 @@ class LiveWxExportBackend:
                         settings,
                         account,
                         db_paths,
-                        force_recapture=account_changed,
+                        force_recapture=(account_changed or pid_restarted),
                     )
                     self._invalidate_changed_markers(settings.plain4_dir, changed_rels)
                     try:
@@ -365,23 +427,36 @@ class LiveWxExportBackend:
                     self._last_fp = current_fp
                     self._reader = PlainSQLiteReader(plain_root, account_wxid=account.wxid)
 
+                if wechat_pids:
+                    self._last_wechat_pids = wechat_pids
                 self_wxid = self._reader.resolve_self_wxid() if self._reader else strip_account_suffix(account.wxid)
+                self._log_state_transition("ok", None, f"account={self_wxid}, version={account.client_version or '4.x'}")
                 self._last_health = ReaderHealth(
                     status="ok",
                     wxid=account.wxid,
                     self_wxid=self_wxid,
                     client_version=str(account.client_version or ""),
+                    wechat_running=True,
                     database_ready=True,
                     last_scan_at=_now_iso(),
                 )
             except (Exception, SystemExit) as exc:
                 err_code, detail = self._classify_error(exc)
-                logger.warning("wxexport_reader degraded (%s): %s", err_code, detail)
+                # Process running but login/key not yet ready -> treat as quiet "waiting" state
+                is_waiting = err_code in {
+                    "WECHAT_PROCESS_NOT_FOUND",
+                    "KEY_CAPTURE_FAILED",
+                    "ACCOUNT_SELECTION_ERROR",
+                    "DATA_DIR_NOT_FOUND",
+                }
+                status = "waiting" if is_waiting else "degraded"
+                self._log_state_transition(status, err_code, detail)
                 self._close_reader_unlocked()
                 self._last_health = ReaderHealth(
-                    status="degraded",
+                    status=status,
                     wxid=getattr(self._account, "wxid", "") or (self.config.account or ""),
                     client_version=str(getattr(self._account, "client_version", "") or ""),
+                    wechat_running=bool(wechat_pids),
                     database_ready=False,
                     last_scan_at=_now_iso(),
                     error_code=err_code,

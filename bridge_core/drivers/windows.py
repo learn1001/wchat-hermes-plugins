@@ -1,15 +1,15 @@
-"""Windows driver integrating local wxexport_reader/chatlog read backends and windows_sender UIA write service."""
+"""Single-process embedded Windows driver hosting wxexport reader and Win32/UIA sender inside Bridge Core."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
+import sys
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Literal, Optional
-
-import httpx
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Optional
 
 from bridge_core.drivers._weflow_common import (
     chat_type_for_session,
@@ -21,8 +21,14 @@ from bridge_core.models import (
     MessageKind,
     NormalizedMessage,
 )
+from windows_sender.backend import Win32UIABackend, WindowsDesktopBackend
+from windows_sender.executor import execute_windows_prepare, execute_windows_send
+from wxexport_reader.backend import LiveWxExportBackend, WxExportBackend
+from wxexport_reader.models import ReaderConfig, ReaderHealth, default_cache_dir
 
 logger = logging.getLogger(__name__)
+
+LifecycleCallback = Callable[[bool, str, str], Awaitable[None]]
 
 _WECHAT_RAW_KIND_MAP = {
     1: MessageKind.TEXT,
@@ -56,52 +62,117 @@ def _parse_iso_or_epoch_ts(raw: Any) -> int:
 
 
 class WindowsDriver:
-    """Connects Bridge Core to Windows wxexport_reader (5035) / chatlog (5030) and windows_sender (5034)."""
+    """Embedded Windows driver running wxexport reader + Win32/UIA sender in-process inside Bridge Core.
+
+    When WeChat (Weixin.exe) is not running or not logged in, enters a quiet ``waiting_for_wechat``
+    lifecycle state and automatically recovers once WeChat launches or restarts.
+    """
 
     name = "windows"
 
     def __init__(
         self,
         *,
-        read_backend: Literal["wxexport", "chatlog"] = "wxexport",
-        wxexport_http_url: str = "http://127.0.0.1:5035",
         wxexport_poll_interval_ms: int = 800,
-        chatlog_http_url: str = "http://127.0.0.1:5030",
-        chatlog_poll_interval_ms: int = 800,
-        sender_url: str = "http://127.0.0.1:5034",
-        sender_token: str = "",
+        wait_wechat_interval_ms: int = 2500,
+        wechat_root: Optional[Path] = None,
+        account: Optional[str] = None,
         my_wxid: str = "wxid_bot_test",
         display_name: str = "Hermes助手",
         aliases: Optional[list[str]] = None,
         subscribed_sessions: Optional[list[str]] = None,
         window_title_strict: bool = True,
-        http_transport: Optional[httpx.AsyncBaseTransport] = None,
+        detached_only: bool = False,
+        idle_threshold_ms: int = 1200,
+        idle_wait_max_ms: int = 6000,
+        restore_focus: bool = True,
+        restore_clipboard: bool = True,
+        auto_prepare: bool = True,
+        reader_backend: Optional[WxExportBackend] = None,
+        sender_backend: Optional[WindowsDesktopBackend] = None,
     ) -> None:
-        self.read_backend = read_backend
-        self.wxexport_http_url = wxexport_http_url.rstrip("/")
         self.wxexport_poll_interval_s = max(0.15, wxexport_poll_interval_ms / 1000.0)
-        self.chatlog_http_url = chatlog_http_url.rstrip("/")
-        self.chatlog_poll_interval_s = max(0.15, chatlog_poll_interval_ms / 1000.0)
-        self.sender_url = sender_url.rstrip("/")
-        self.sender_token = sender_token.strip()
+        self.wait_wechat_interval_s = max(0.25, wait_wechat_interval_ms / 1000.0)
         self.my_wxid = my_wxid
         self.display_name = display_name
         self.aliases = aliases or [display_name]
         self.subscribed_sessions = list(subscribed_sessions or [])
         self.window_title_strict = window_title_strict
-        self._http = httpx.AsyncClient(
-            timeout=httpx.Timeout(20.0, connect=3.0),
-            transport=http_transport,
-            trust_env=False,
+        self.detached_only = detached_only
+        self.auto_prepare = auto_prepare
+
+        self._reader_config = ReaderConfig(
+            wechat_root=wechat_root,
+            account=account or None,
+            cache_dir=default_cache_dir(),
         )
+        self._reader: Optional[WxExportBackend] = reader_backend
+        self._sender: Optional[WindowsDesktopBackend] = sender_backend
+        self._sender_init_error: Optional[str] = None
+        self._sender_options = {
+            "idle_threshold_ms": max(0, int(idle_threshold_ms)),
+            "idle_wait_max_ms": max(0, int(idle_wait_max_ms)),
+            "restore_focus": bool(restore_focus),
+            "restore_clipboard": bool(restore_clipboard),
+        }
+
+        self._ui_lock: Optional[asyncio.Lock] = None
         self._sub_task: Optional[asyncio.Task[None]] = None
         self._stopped = False
         self._realtime_connected = False
+        self._ready = False
+        self._wechat_running = False
+        self._lifecycle_state = "waiting_for_wechat"
+        self._lifecycle_detail = "Waiting for WeChat process (Weixin.exe) to start and log in"
+        self._lifecycle_cb: Optional[LifecycleCallback] = None
         self._wxexport_poll_state: dict[str, dict[str, Any]] = {}
-        self._chatlog_poll_state: dict[str, dict[str, Any]] = {}
+
+    def _get_ui_lock(self) -> asyncio.Lock:
+        if self._ui_lock is None:
+            self._ui_lock = asyncio.Lock()
+        return self._ui_lock
+
+    def _get_reader(self) -> WxExportBackend:
+        if self._reader is None:
+            self._reader = LiveWxExportBackend(self._reader_config)
+        return self._reader
+
+    def _get_sender(self) -> Optional[WindowsDesktopBackend]:
+        if self._sender is not None:
+            return self._sender
+        if sys.platform != "win32":
+            self._sender_init_error = "Win32UIABackend requires Windows"
+            return None
+        try:
+            self._sender = Win32UIABackend(**self._sender_options)
+            self._sender_init_error = None
+            return self._sender
+        except Exception as exc:
+            self._sender_init_error = str(exc)
+            logger.warning("Embedded Windows sender unavailable: %s", exc)
+            return None
+
+    def set_lifecycle_callback(self, callback: Optional[LifecycleCallback]) -> None:
+        self._lifecycle_cb = callback
+
+    def get_lifecycle_info(self) -> dict[str, Any]:
+        return {
+            "state": self._lifecycle_state,
+            "wechat_running": self._wechat_running,
+            "detail": self._lifecycle_detail,
+        }
 
     async def start(self) -> None:
         self._stopped = False
+        # Probe once on startup (non-fatal): if WeChat isn't running yet, stay in waiting_for_wechat.
+        try:
+            health = await asyncio.to_thread(self._get_reader().health)
+            self._apply_reader_health_snapshot(health)
+        except Exception as exc:
+            self._ready = False
+            self._wechat_running = False
+            self._lifecycle_state = "waiting_for_wechat"
+            self._lifecycle_detail = str(exc)[:240]
 
     async def stop(self) -> None:
         self._stopped = True
@@ -111,13 +182,26 @@ class WindowsDriver:
                 await self._sub_task
             except asyncio.CancelledError:
                 pass
-        await self._http.aclose()
+            self._sub_task = None
+        if self._reader is not None:
+            try:
+                await asyncio.to_thread(self._reader.close)
+            except Exception:
+                pass
 
-    def _sender_headers(self) -> dict[str, str]:
-        return {"X-Sender-Token": self.sender_token} if self.sender_token else {}
-
-    def _read_base_url(self) -> str:
-        return self.wxexport_http_url if self.read_backend == "wxexport" else self.chatlog_http_url
+    def _apply_reader_health_snapshot(self, health: ReaderHealth) -> None:
+        self._wechat_running = bool(getattr(health, "wechat_running", False) or health.database_ready)
+        if health.database_ready:
+            if health.self_wxid and self.my_wxid == "wxid_bot_test":
+                self.my_wxid = health.self_wxid
+            self._lifecycle_state = "ready"
+            self._lifecycle_detail = f"WeChat 4.x ready ({health.self_wxid or health.wxid or self.my_wxid})"
+        elif health.status == "waiting":
+            self._lifecycle_state = "waiting_for_wechat"
+            self._lifecycle_detail = health.detail or "Waiting for WeChat process (Weixin.exe) to start and log in"
+        else:
+            self._lifecycle_state = "degraded"
+            self._lifecycle_detail = health.detail or health.error_code or "wxexport backend degraded"
 
     def _normalize_chatlog_item(self, session_id: str, item: dict[str, Any]) -> NormalizedMessage:
         raw_type = int(item.get("type") if item.get("type") is not None else 1)
@@ -151,35 +235,26 @@ class WindowsDriver:
     async def get_account_status(self) -> AccountStatus:
         read_ok = False
         try:
-            if self.read_backend == "wxexport":
-                r = await self._http.get(f"{self.wxexport_http_url}/health")
-                if r.status_code == 200:
-                    data = r.json()
-                    read_ok = data.get("status") == "ok" and bool(data.get("database_ready"))
-                    if not read_ok:
-                        logger.warning(
-                            "wxexport_reader degraded (%s): %s",
-                            data.get("error_code") or data.get("status"),
-                            data.get("detail") or "database not ready",
-                        )
-            else:
-                r = await self._http.get(f"{self.chatlog_http_url}/api/v1/session", params={"limit": 1, "format": "json"})
-                read_ok = r.status_code == 200
+            health = await asyncio.to_thread(self._get_reader().health)
+            self._apply_reader_health_snapshot(health)
+            read_ok = health.status == "ok" and bool(health.database_ready)
         except Exception as exc:
-            if self.read_backend == "wxexport":
-                logger.warning("wxexport_reader health check failed (%s)", exc)
+            self._lifecycle_state = "degraded"
+            self._lifecycle_detail = str(exc)[:240]
             read_ok = False
 
         send_ok = False
         desktop_locked = False
-        try:
-            sr = await self._http.get(f"{self.sender_url}/health")
-            if sr.status_code == 200:
-                sdata = sr.json()
-                desktop_locked = bool(sdata.get("desktop_locked"))
-                send_ok = (not desktop_locked) and bool(sdata.get("interactive")) and bool(sdata.get("wechat_running"))
-        except Exception:
-            send_ok = False
+        sender = self._get_sender()
+        if sender is not None:
+            try:
+                dstate = await asyncio.to_thread(sender.check_desktop_state)
+                desktop_locked = bool(dstate.desktop_locked)
+                send_ok = (not desktop_locked) and bool(dstate.interactive) and bool(dstate.wechat_running)
+                if dstate.wechat_running:
+                    self._wechat_running = True
+            except Exception:
+                send_ok = False
 
         return AccountStatus(
             platform="windows",
@@ -194,17 +269,12 @@ class WindowsDriver:
                 "desktop_unlocked": not desktop_locked,
                 "send_file": False,
                 "window_title_check": self.window_title_strict,
+                "embedded_single_process": True,
             },
         )
 
     async def list_sessions(self, keyword: str = "", limit: int = 100) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {"format": "json", "limit": limit}
-        if keyword:
-            params["keyword"] = keyword
-        resp = await self._http.get(f"{self._read_base_url()}/api/v1/session", params=params)
-        resp.raise_for_status()
-        data = resp.json()
-        items = data.get("items") if isinstance(data, dict) else data
+        items = await asyncio.to_thread(self._get_reader().list_sessions, keyword=keyword, limit=limit)
         out: list[dict[str, Any]] = []
         kw = keyword.lower().strip()
         for row in items or []:
@@ -216,34 +286,16 @@ class WindowsDriver:
         return out[:limit]
 
     async def list_contacts(self, keyword: str = "", limit: int = 100) -> list[dict[str, Any]]:
-        resp = await self._http.get(
-            f"{self._read_base_url()}/api/v1/contact",
-            params={"keyword": keyword, "format": "json"},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        items = data.get("items") if isinstance(data, dict) else data
+        items = await asyncio.to_thread(self._get_reader().list_contacts, keyword=keyword, limit=limit)
         return list(items or [])[:limit]
 
     async def get_messages(self, session_id: str, limit: int = 50, offset: int = 0) -> list[NormalizedMessage]:
-        resp = await self._http.get(
-            f"{self._read_base_url()}/api/v1/chatlog",
-            params={"talker": session_id, "limit": limit, "offset": offset, "format": "json"},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        items = data.get("items") if isinstance(data, dict) else data
+        items = await asyncio.to_thread(self._get_reader().get_chatlog, session_id, limit=limit, offset=offset)
         return [self._normalize_chatlog_item(session_id, item) for item in (items or [])]
 
     async def get_group_members(self, session_id: str) -> list[dict[str, Any]]:
-        resp = await self._http.get(
-            f"{self._read_base_url()}/api/v1/chatroom",
-            params={"keyword": session_id, "format": "json"},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        items = data.get("items") if isinstance(data, dict) else data
-        for room in items or []:
+        rooms = await asyncio.to_thread(self._get_reader().get_chatroom, keyword=session_id)
+        for room in rooms or []:
             if room.get("name") == session_id or room.get("userName") == session_id:
                 return list(room.get("users") or [])
         return []
@@ -251,10 +303,7 @@ class WindowsDriver:
     async def subscribe_events(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
         if self._sub_task and not self._sub_task.done():
             return
-        if self.read_backend == "wxexport":
-            self._sub_task = asyncio.create_task(self._wxexport_poll_loop(on_message))
-        else:
-            self._sub_task = asyncio.create_task(self._chatlog_poll_loop(on_message))
+        self._sub_task = asyncio.create_task(self._wxexport_poll_loop(on_message))
 
     @staticmethod
     def _poll_msg_key(msg: NormalizedMessage) -> str:
@@ -305,67 +354,90 @@ class WindowsDriver:
                     seen_set.discard(evicted)
                 await on_message(msg)
 
-    async def poll_wxexport_once(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
-        """Single poll cycle over subscribed sessions for local wxexport_reader backend."""
+    async def poll_wxexport_once(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> bool:
+        """Single lifecycle-aware poll tick. Returns True when WeChat is ready, False while waiting."""
+        health = await asyncio.to_thread(self._get_reader().health)
+        self._apply_reader_health_snapshot(health)
+
+        if not health.database_ready:
+            self._realtime_connected = False
+            if self._ready:
+                self._ready = False
+                self._wxexport_poll_state.clear()
+                logger.info(
+                    "WeChat offline (%s); Bridge Core switched to %s and will keep waiting",
+                    health.error_code or health.status,
+                    self._lifecycle_state,
+                )
+                if callable(self._lifecycle_cb):
+                    try:
+                        await self._lifecycle_cb(False, self._lifecycle_state, self._lifecycle_detail)
+                    except Exception as exc:
+                        logger.debug("Lifecycle offline callback error: %s", exc)
+            return False
+
+        became_ready = not self._ready
+        if became_ready:
+            self._ready = True
+            logger.info("WeChat process & database ready (%s); activating Bridge Core sync", self._lifecycle_detail)
+            if callable(self._lifecycle_cb):
+                try:
+                    await self._lifecycle_cb(True, "ready", self._lifecycle_detail)
+                except Exception as exc:
+                    logger.warning("Lifecycle ready callback error: %s", exc)
+
         await self._poll_sessions_once(self._wxexport_poll_state, on_message)
+        self._realtime_connected = True
+        return True
 
     async def _wxexport_poll_loop(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
         while not self._stopped:
+            is_ready = False
             try:
-                await self.poll_wxexport_once(on_message)
-                self._realtime_connected = True
+                is_ready = await self.poll_wxexport_once(on_message)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
                 self._realtime_connected = False
-                logger.warning("wxexport poll error (%s)", exc)
-            await asyncio.sleep(self.wxexport_poll_interval_s)
-        self._realtime_connected = False
-
-    async def poll_chatlog_once(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
-        """Single poll cycle over subscribed sessions for chatlog read backend."""
-        await self._poll_sessions_once(self._chatlog_poll_state, on_message)
-
-    async def _chatlog_poll_loop(self, on_message: Callable[[NormalizedMessage], Awaitable[None]]) -> None:
-        while not self._stopped:
-            try:
-                await self.poll_chatlog_once(on_message)
-                self._realtime_connected = True
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                self._realtime_connected = False
-                logger.warning("chatlog poll error (%s)", exc)
-            await asyncio.sleep(self.chatlog_poll_interval_s)
+                logger.warning("Embedded wxexport poll error (%s)", exc)
+            delay = self.wxexport_poll_interval_s if is_ready else self.wait_wechat_interval_s
+            await asyncio.sleep(delay)
         self._realtime_connected = False
 
     async def prepare_send_targets(self, targets: list[dict[str, str]]) -> dict[str, Any]:
-        """Ask local windows_sender to auto-open/detach allowlisted chats at startup (non-fatal)."""
+        """Auto-open/detach allowlisted chats in-process via embedded Win32/UIA backend (non-fatal)."""
         if not targets:
             return {"prepared": True, "skipped": True, "results": []}
-        auto_raw = os.getenv("WINDOWS_SENDER_AUTO_PREPARE", "true").strip().lower()
-        if auto_raw in {"0", "false", "no", "off"}:
-            return {"prepared": False, "skipped": True, "reason": "disabled_by_env", "results": []}
+        auto_raw = os.getenv("WINDOWS_SENDER_AUTO_PREPARE", "").strip().lower()
+        if auto_raw in {"0", "false", "no", "off"} or (not auto_raw and not self.auto_prepare):
+            return {"prepared": False, "skipped": True, "reason": "disabled", "results": []}
+        sender = self._get_sender()
+        if sender is None:
+            return {
+                "prepared": False,
+                "error_code": "WINDOWS_SENDER_UNAVAILABLE",
+                "detail": self._sender_init_error or "Embedded Windows sender unavailable",
+                "results": [],
+            }
         try:
-            resp = await self._http.post(
-                f"{self.sender_url}/prepare",
-                json={"targets": targets},
-                headers=self._sender_headers(),
-                timeout=httpx.Timeout(30.0, connect=3.0),
-            )
-            body = resp.json() if resp.content else {}
-            if resp.status_code == 200:
-                routes = [f"{r.get('expectedWindowTitle') or r.get('target')}={r.get('route')}" for r in (body.get("results") or [])]
-                logger.info("Windows sender startup prepare finished: %s", ", ".join(routes) or "ok")
+            async with self._get_ui_lock():
+                status_code, body = await asyncio.to_thread(execute_windows_prepare, sender, targets)
+            if status_code == 200:
+                routes = [
+                    f"{r.get('expectedWindowTitle') or r.get('target')}={r.get('route')}"
+                    for r in (body.get("results") or [])
+                ]
+                logger.info("Embedded Windows sender prepare finished: %s", ", ".join(routes) or "ok")
                 return body
-            logger.warning(
-                "Windows sender startup prepare returned HTTP %s (%s)",
-                resp.status_code,
-                body.get("error_code") or body.get("detail") or resp.text[:160],
+            logger.info(
+                "Embedded Windows sender prepare deferred (status=%s, code=%s): %s",
+                status_code,
+                body.get("error_code"),
+                body.get("detail"),
             )
-            return {"prepared": False, "error_code": body.get("error_code") or f"HTTP_{resp.status_code}", "results": []}
+            return body
         except Exception as exc:
-            logger.warning("Windows sender startup prepare skipped (%s)", exc)
+            logger.warning("Embedded Windows sender prepare skipped (%s)", exc)
             return {"prepared": False, "error_code": "WINDOWS_SENDER_PREPARE_ERROR", "detail": str(exc), "results": []}
 
     async def verify_and_send_text(
@@ -375,57 +447,55 @@ class WindowsDriver:
         expected_window_title: Optional[str],
         text: str,
     ) -> DriverSendOutcome:
-        payload: dict[str, Any] = {"target": search_target, "text": text}
-        if expected_window_title and self.window_title_strict:
-            payload["expectedWindowTitle"] = expected_window_title
-        try:
-            resp = await self._http.post(
-                f"{self.sender_url}/send",
-                json=payload,
-                headers=self._sender_headers(),
-                timeout=httpx.Timeout(25.0, connect=3.0),
-            )
-        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        _ = session_id
+        sender = self._get_sender()
+        if sender is None:
             return DriverSendOutcome(
                 executed=False,
-                retryable=True,
-                error_code="WINDOWS_SENDER_UNREACHABLE",
-                error_message=str(exc),
+                retryable=False,
+                error_code="WINDOWS_SENDER_UNAVAILABLE",
+                error_message=self._sender_init_error or "Embedded Windows sender unavailable",
             )
-        except httpx.RequestError as exc:
-            # Timeout or dropped response after connect: UI paste/Enter may have already fired.
+        expected = expected_window_title if self.window_title_strict else None
+        try:
+            async with self._get_ui_lock():
+                status_code, body = await asyncio.to_thread(
+                    execute_windows_send,
+                    sender,
+                    target=search_target,
+                    text=text,
+                    expected_window_title=expected,
+                    require_expected_title=self.window_title_strict,
+                    detached_only=self.detached_only,
+                )
+        except Exception as exc:
             return DriverSendOutcome(
                 executed=False,
                 uncertain=True,
                 retryable=False,
-                error_code="WINDOWS_SENDER_TIMEOUT_UNKNOWN",
-                error_message=str(exc),
+                error_code="WINDOWS_SENDER_EXCEPTION_UNKNOWN",
+                error_message=str(exc)[:240],
             )
 
-        try:
-            body = resp.json()
-        except Exception:
-            body = {"detail": resp.text}
-
-        if resp.status_code == 200 and body.get("executed") is True:
+        if status_code == 200 and body.get("executed") is True:
             return DriverSendOutcome(executed=True)
 
         if (
             body.get("executed") is None
             or body.get("error_code") == "UI_STATE_UNKNOWN"
-            or (resp.status_code >= 500 and resp.status_code != 503)
+            or (status_code >= 500 and status_code != 503)
         ):
             return DriverSendOutcome(
                 executed=False,
                 uncertain=True,
                 retryable=False,
-                error_code=str(body.get("error_code") or f"HTTP_{resp.status_code}"),
-                error_message=str(body.get("detail") or resp.text)[:240],
+                error_code=str(body.get("error_code") or f"HTTP_{status_code}"),
+                error_message=str(body.get("detail") or "send outcome uncertain")[:240],
             )
 
         return DriverSendOutcome(
             executed=False,
-            retryable=resp.status_code in {503},
-            error_code=str(body.get("error_code") or f"HTTP_{resp.status_code}"),
-            error_message=str(body.get("detail") or resp.text)[:240],
+            retryable=(status_code == 503),
+            error_code=str(body.get("error_code") or f"HTTP_{status_code}"),
+            error_message=str(body.get("detail") or "send aborted")[:240],
         )

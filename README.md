@@ -22,8 +22,8 @@
   - **全局串行发消息队列 & 状态机**：`PENDING -> SENDING -> AWAITING_ACK -> CONFIRMED / UNKNOWN / FAILED`，通过读端回声确认完成 ACK；**`UNKNOWN` 状态绝不自动重试**，防止UI发送不确定时重复发消息。
   - **强安全护栏**：会话级 `allow_read` / `allow_send` 白名单、全局唯一 `search_target`、发送前窗口标题校验（`expected_window_title`）、紧急 Kill Switch（`POST /v1/admin/kill-switch`）与密钥脱敏审计日志。
 - **跨平台驱动解耦**
-  - 统一驱动接口支持 `synthetic`（测试）、`macos`、`windows`（Phase 4 规划 `linux`）。
-  - **Windows 端零依赖 macOS 第三方仓库**：发送服务 `windows_sender` 完全内置于本仓库中。
+  - 统一驱动接口支持 `synthetic`（测试）、`macos`、`windows`、`linux`。
+  - **Windows / Linux 端均零依赖 macOS 第三方仓库**：发送服务（`windows_sender` / `linux_sender`）与本地 4.x 读端（`wxexport_reader` / `linux_reader`）均内置于本仓库中。
 
 ---
 
@@ -31,9 +31,9 @@
 
 ```mermaid
 flowchart LR
-    WC["个人微信客户端<br/>(macOS / Windows)"]
-    READ["本地读端<br/>macOS: weflow-api-cli (5031/5032)<br/>Windows: wxexport_reader (5035) / chatlog (5030)"]
-    WRITE["本地写端<br/>macOS: WeChatBridge (5033)<br/>Windows: windows_sender (5034)"]
+    WC["个人微信客户端<br/>(macOS / Windows / Linux)"]
+    READ["本地读端<br/>macOS: weflow-api-cli (5031/5032)<br/>Windows: 内嵌 wxexport（同进程）<br/>Linux: linux_reader (5037)"]
+    WRITE["本地写端<br/>macOS: WeChatBridge (5033)<br/>Windows: 内嵌 Win32/UIA（同进程）<br/>Linux: linux_sender (5036)"]
     BC["Bridge Core (127.0.0.1:18790)<br/>SQLite WAL · 串行发送队列 · 白名单 · 审计脱敏"]
     IG["TypeSafe AI System One<br/>非 @ 意图门控 + 10条上下文"]
     HP["Hermes Platform Plugin<br/>(weixin_bridge)"]
@@ -56,9 +56,9 @@ flowchart LR
 | --- | --- | --- | --- |
 | **Phase 0** | macOS 基线验证 | 已完成 | 验证 `WeChatBridge` 与 `weflow-api-cli` 本地读写链路与合成测试 |
 | **Phase 1** | Bridge Core + TypeSafe Gate + Hermes Plugin | 已完成 | 完成核心桥接、群聊门控、Hermes 插件及单测/集成测试 |
-| **Phase 2** | Windows 本地客户端适配 | 代码已完成 | 内置 `windows_sender`（Win32 锁屏检测 + UIA）、`wxexport_reader`（微信 4.2.x 本地只读适配）及 `WindowsDriver` |
+| **Phase 2** | Windows 单进程客户端适配 | 代码已完成 | `Bridge Core` 同进程内嵌 `wxexport`（微信 4.2.x 只读解析 + 微信进程未启动持续等待/重启自恢复状态机）与 `Win32/UIA` 写端（独立窗口优先 + `AttachThreadInput` 前景复核），Windows 端只需启动单一 `Bridge Core` 进程 |
 | **Phase 3** | WeChat MCP Server | 规划中 | 基于 Bridge Core 封装标准 MCP Server 与通用 Webhook/WS 适配 |
-| **Phase 4** | Linux 容器化部署 | 规划中 | Docker / Selkies 等容器化微信桌面运行方案 |
+| **Phase 4** | Linux 桌面与容器化部署 | 代码已完成 | 内置 `linux_sender`（X11 进程归属校验 + 独立窗口直发 + Header OCR）、`linux_reader`（复用 4.x `PlainSQLiteReader`，支持明文镜像/解密命令/`sqlcipher`）、`LinuxDriver`、`scripts/linux_stack.sh` 与 `docker/docker-compose.linux.yml` |
 
 ---
 
@@ -72,7 +72,8 @@ flowchart LR
 │   │   ├── _weflow_common.py           # WeFlow ChatLab 消息标准化公共解析
 │   │   ├── synthetic.py                # 合成测试驱动
 │   │   ├── macos.py                    # macOS 驱动（weflow-api-cli + WeChatBridge）
-│   │   └── windows.py                  # Windows 驱动（wxexport_reader / chatlog + windows_sender）
+│   │   ├── windows.py                  # Windows 驱动（wxexport_reader / chatlog + windows_sender）
+│   │   └── linux.py                    # Linux 驱动（linux_reader / chatlog + linux_sender）
 │   ├── app.py                          # REST + WebSocket API 入口
 │   ├── audit.py                        # 敏感信息脱敏审计日志
 │   ├── config.py                       # YAML + Env 配置加载
@@ -88,6 +89,14 @@ flowchart LR
 │   ├── parser.py                       # 明文 SQLite / ext_buffer protobuf 解析与消息标准化
 │   ├── backend.py                      # wxexport 密钥缓存、WAL 增量合并与降级诊断
 │   └── server.py                       # 回环 HTTP 服务（127.0.0.1:5035，兼容 chatlog 契约）
+├── linux_sender/                       # Linux X11 自包含写端服务（xdotool + xprop + xclip + OCR）
+│   ├── backend.py                      # X11 锁屏检测、进程归属校验、独立窗口直发与焦点/剪贴板恢复
+│   └── server.py                       # HTTP 服务（127.0.0.1:5036，GET /health, POST /prepare, POST /send）
+├── linux_reader/                       # Linux 本地只读 HTTP 读端（复用 4.x PlainSQLiteReader）
+│   ├── backend.py                      # 明文镜像 / 外部解密命令 / sqlcipher WAL 增量刷新
+│   └── server.py                       # 回环 HTTP 服务（127.0.0.1:5037，兼容 chatlog 契约）
+├── docker/
+│   └── docker-compose.linux.yml        # linuxserver/weixin 容器化部署模板（Selkies Web 远程扫码）
 ├── hermes_plugin/weixin_bridge/        # Hermes Agent 独立平台插件
 │   ├── plugin.yaml                     # 插件清单与声明工具/环境变量
 │   ├── adapter.py                      # WeixinBridgeAdapter(BasePlatformAdapter) 与 register(ctx)

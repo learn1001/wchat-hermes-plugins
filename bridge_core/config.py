@@ -29,12 +29,26 @@ class MacOSDriverConfig(BaseModel):
 
 
 class WindowsDriverConfig(BaseModel):
-    read_backend: Literal["wxexport", "chatlog"] = "wxexport"
-    wxexport_http_url: str = "http://127.0.0.1:5035"
     wxexport_poll_interval_ms: int = 800
+    wait_wechat_interval_ms: int = 2500
+    wechat_root: str = ""
+    account: str = ""
+    window_title_strict: bool = True
+    detached_only: bool = False
+    idle_threshold_ms: int = 1200
+    idle_wait_max_ms: int = 6000
+    restore_focus: bool = True
+    restore_clipboard: bool = True
+    auto_prepare: bool = True
+
+
+class LinuxDriverConfig(BaseModel):
+    read_backend: Literal["linux_reader", "chatlog"] = "linux_reader"
+    reader_http_url: str = "http://127.0.0.1:5037"
+    reader_poll_interval_ms: int = 800
     chatlog_http_url: str = "http://127.0.0.1:5030"
     chatlog_poll_interval_ms: int = 800
-    sender_url: str = "http://127.0.0.1:5034"
+    sender_url: str = "http://127.0.0.1:5036"
     sender_token: str = ""
     window_title_strict: bool = True
 
@@ -43,6 +57,7 @@ class DriverConfig(BaseModel):
     type: str = "synthetic"
     macos: MacOSDriverConfig = Field(default_factory=MacOSDriverConfig)
     windows: WindowsDriverConfig = Field(default_factory=WindowsDriverConfig)
+    linux: LinuxDriverConfig = Field(default_factory=LinuxDriverConfig)
 
 
 class SendPolicyConfig(BaseModel):
@@ -126,19 +141,73 @@ def load_bridge_config(
         cfg.server.audit_log_dir = os.environ["WCHAT_AUDIT_DIR"].strip()
     if os.getenv("WECHATBRIDGE_API_TOKEN"):
         cfg.driver.macos.wechatbridge_token = os.environ["WECHATBRIDGE_API_TOKEN"].strip()
-    if os.getenv("WINDOWS_SENDER_TOKEN"):
-        cfg.driver.windows.sender_token = os.environ["WINDOWS_SENDER_TOKEN"].strip()
-    if os.getenv("WCHAT_WINDOWS_READ_BACKEND"):
-        rb = os.environ["WCHAT_WINDOWS_READ_BACKEND"].strip().lower()
-        if rb in {"wxexport", "chatlog"}:
-            cfg.driver.windows.read_backend = rb  # type: ignore[assignment]
-    if os.getenv("CHATLOG_HTTP_URL"):
-        cfg.driver.windows.chatlog_http_url = os.environ["CHATLOG_HTTP_URL"].strip()
-    if os.getenv("WXEXPORT_HTTP_URL"):
-        cfg.driver.windows.wxexport_http_url = os.environ["WXEXPORT_HTTP_URL"].strip()
+    if os.getenv("WXEXPORT_WECHAT_ROOT"):
+        cfg.driver.windows.wechat_root = os.environ["WXEXPORT_WECHAT_ROOT"].strip()
+    if os.getenv("WXEXPORT_ACCOUNT"):
+        cfg.driver.windows.account = os.environ["WXEXPORT_ACCOUNT"].strip()
     if os.getenv("WXEXPORT_POLL_INTERVAL_MS"):
         try:
             cfg.driver.windows.wxexport_poll_interval_ms = int(os.environ["WXEXPORT_POLL_INTERVAL_MS"].strip())
         except ValueError:
             pass
+    if os.getenv("WINDOWS_WAIT_WECHAT_INTERVAL_MS"):
+        try:
+            cfg.driver.windows.wait_wechat_interval_ms = int(os.environ["WINDOWS_WAIT_WECHAT_INTERVAL_MS"].strip())
+        except ValueError:
+            pass
+    if os.getenv("WINDOWS_SENDER_ALLOW_UNVERIFIED"):
+        raw = os.environ["WINDOWS_SENDER_ALLOW_UNVERIFIED"].strip().lower()
+        if raw in {"1", "true", "yes"}:
+            cfg.driver.windows.window_title_strict = False
+    if os.getenv("WINDOWS_SENDER_DETACHED_ONLY"):
+        raw = os.environ["WINDOWS_SENDER_DETACHED_ONLY"].strip().lower()
+        if raw in {"1", "true", "yes", "on"}:
+            cfg.driver.windows.detached_only = True
+        elif raw in {"0", "false", "no", "off"}:
+            cfg.driver.windows.detached_only = False
+    if os.getenv("WINDOWS_SENDER_IDLE_THRESHOLD_MS"):
+        try:
+            cfg.driver.windows.idle_threshold_ms = int(os.environ["WINDOWS_SENDER_IDLE_THRESHOLD_MS"].strip())
+        except ValueError:
+            pass
+    if os.getenv("WINDOWS_SENDER_IDLE_WAIT_MAX_MS"):
+        try:
+            cfg.driver.windows.idle_wait_max_ms = int(os.environ["WINDOWS_SENDER_IDLE_WAIT_MAX_MS"].strip())
+        except ValueError:
+            pass
+    if os.getenv("WINDOWS_SENDER_RESTORE_FOCUS"):
+        raw = os.environ["WINDOWS_SENDER_RESTORE_FOCUS"].strip().lower()
+        if raw in {"0", "false", "no", "off"}:
+            cfg.driver.windows.restore_focus = False
+        elif raw in {"1", "true", "yes", "on"}:
+            cfg.driver.windows.restore_focus = True
+    if os.getenv("WINDOWS_SENDER_RESTORE_CLIPBOARD"):
+        raw = os.environ["WINDOWS_SENDER_RESTORE_CLIPBOARD"].strip().lower()
+        if raw in {"0", "false", "no", "off"}:
+            cfg.driver.windows.restore_clipboard = False
+        elif raw in {"1", "true", "yes", "on"}:
+            cfg.driver.windows.restore_clipboard = True
+    if os.getenv("WINDOWS_SENDER_AUTO_PREPARE"):
+        raw = os.environ["WINDOWS_SENDER_AUTO_PREPARE"].strip().lower()
+        if raw in {"0", "false", "no", "off"}:
+            cfg.driver.windows.auto_prepare = False
+        elif raw in {"1", "true", "yes", "on"}:
+            cfg.driver.windows.auto_prepare = True
+    if os.getenv("LINUX_SENDER_TOKEN"):
+        cfg.driver.linux.sender_token = os.environ["LINUX_SENDER_TOKEN"].strip()
+    if os.getenv("LINUX_SENDER_URL"):
+        cfg.driver.linux.sender_url = os.environ["LINUX_SENDER_URL"].strip()
+    if os.getenv("WCHAT_LINUX_READ_BACKEND"):
+        lrb = os.environ["WCHAT_LINUX_READ_BACKEND"].strip().lower()
+        if lrb in {"linux_reader", "chatlog"}:
+            cfg.driver.linux.read_backend = lrb  # type: ignore[assignment]
+    if os.getenv("LINUX_READER_HTTP_URL"):
+        cfg.driver.linux.reader_http_url = os.environ["LINUX_READER_HTTP_URL"].strip()
+    if os.getenv("LINUX_READER_POLL_INTERVAL_MS"):
+        try:
+            cfg.driver.linux.reader_poll_interval_ms = int(os.environ["LINUX_READER_POLL_INTERVAL_MS"].strip())
+        except ValueError:
+            pass
+    if os.getenv("LINUX_CHATLOG_HTTP_URL"):
+        cfg.driver.linux.chatlog_http_url = os.environ["LINUX_CHATLOG_HTTP_URL"].strip()
     return cfg

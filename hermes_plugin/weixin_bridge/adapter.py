@@ -292,6 +292,15 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
                             await self.process_bridge_message(payload)
                         except Exception as proc_exc:
                             logger.warning("Failed to process inbound Bridge message (seq=%s): %s", seq, proc_exc)
+                    elif event.get("event_type") == "status_change":
+                        payload = event.get("payload") or {}
+                        if payload.get("online") is True:
+                            logger.info("Bridge Core reported WeChat online (%s); refreshing group metadata", payload.get("state") or "ready")
+                            try:
+                                await self._refresh_metadata()
+                                self._last_metadata_refresh_mono = time.monotonic()
+                            except Exception as meta_exc:
+                                logger.warning("Metadata refresh after WeChat online event failed: %s", meta_exc)
                 # Stream closed cleanly by server (e.g. Bridge restart); reconnect with backoff.
                 is_retry = True
                 if not self._stopped:
@@ -518,7 +527,11 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
                 retryable=False,
                 error_kind="unknown",
             )
-        retryable = err_code in {"WECHATBRIDGE_UNREACHABLE", "WINDOWS_SENDER_UNREACHABLE"}
+        retryable = err_code in {
+            "WECHATBRIDGE_UNREACHABLE",
+            "WINDOWS_SENDER_UNREACHABLE",
+            "LINUX_SENDER_UNREACHABLE",
+        }
         return SendResult(
             success=False,
             error=rec.get("error_message") or err_code or "send_failed",

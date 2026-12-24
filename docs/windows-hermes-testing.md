@@ -1,23 +1,20 @@
 # Windows 部署与启动手册（个人微信 Bridge + Hermes）
 
 本文档提供 **Windows 10/11** 从零部署、配置、启动与排查 `wchat-hermes-plugins` 的完整步骤。  
-Windows 方案的所有自研代码均在当前仓库内，**不依赖 macOS 第三方仓库**，也**不依赖外部 WeFlow-Lite 桌面程序**：写端内置 `windows_sender`（`5034`），读端内置 **`wxexport_reader`**（`5035`，基于 PyPI `wxexport`），同时保留对接已有 Go `chatlog`（`5030`）的可选支持。
+Windows 方案的所有自研代码均在当前仓库内，**不依赖 macOS 第三方仓库**，也不再需要拉起多个辅助服务进程：**`Bridge Core`（`127.0.0.1:18790`）在单一进程内同时托管 `wxexport` 读端（基于 PyPI `wxexport`）与 `Win32/UIA` 写端**，并在微信进程（`Weixin.exe`）尚未启动或中途重启时自动进入持续等待、上线即自恢复。
 
 ---
 
 ## 1. 架构与端口一览
 
-Windows 端读写职责清晰分离：
+Windows 端采用**单进程内嵌架构**（仅需启动 `Bridge Core` 一个服务进程）：
 
 | 组件 | 默认端口 | 所在位置 | 职责 |
 | --- | --- | --- | --- |
-| **`wxexport_reader`**（默认读端） | `5035`（HTTP） | 本仓库内置（基于 `wxexport`） | 从运行中微信 4.2.x 提取密钥并只读解密本地库（含 WAL 合并），提供本地 HTTP 接口 |
-| **Go `chatlog`**（备选读端） | `5030` | 外部独立程序（仅限已有归档或社区 Fork） | 解密本地微信库并提供 HTTP 轮询接口 |
-| **`windows_sender`**（写端） | `5034` | 本仓库内置 | Win32 锁屏/RDP 检测 + UIAutomation 操控官方微信发消息 |
-| **`Bridge Core`**（桥接核心） | `18790` | 本仓库内置 | 白名单、防串群、串行发送队列、回声 ACK、事件总线 |
+| **`Bridge Core`**（单进程核心） | `18790` | 本仓库内置 | 同进程内嵌 **`wxexport` 读端**（进程存活监测、密钥提取、WAL 增量只读解密）+ **`Win32/UIA` 写端**（独立窗口直发、`AttachThreadInput` 前景复核、空闲等待与焦点/剪贴板恢复）+ 白名单、串行队列、回声 ACK 与事件总线 |
 | **Hermes `weixin-bridge` 插件** | — | 本仓库内置 | 接入 Hermes Gateway + TypeSafe AI 群聊意图门控 + 3 个只读工具 |
 
-> **重要边界**：只安装并登录官方微信 PC 客户端时，`windows_sender` 可以发消息，但官方微信本身不暴露消息读取接口；**必须启动 `wxexport_reader`（默认，由启动脚本自动拉起）或 `chatlog` 读端**，群消息才能推送到 Hermes。
+> **微信生命周期自动等待**：可以先启动 `Bridge Core` 和 Hermes，再打开登录微信。微信未启动时 `Bridge Core` 不会退出也不会刷报错，`/v1/health` 返回 `state: "waiting_for_wechat"`；一旦检测到 `Weixin.exe` 启动并登录完成，自动解密并补跑会话绑定解析、基线游标锚定、群昵称刷新与独立窗口自动准备。
 
 ---
 
@@ -25,7 +22,7 @@ Windows 端读写职责清晰分离：
 
 ### 2.1 基础软件要求
 - Windows 10 / 11 x64（需处于**登录亮屏的交互桌面会话**，避免锁屏或断开 RDP）
-- 官方微信 PC 客户端（已实测适配 **4.2.x**），并已登录测试账号
+- 官方微信 PC 客户端（已实测适配 **4.2.x**）
 - Python 3.10+（推荐同时安装 `uv`）与 Git（`wxexport` 需 Python 3.10+）
 - 已安装 Hermes Agent（本机 Windows Hermes，或准备通过内网隧道远程接入的 Mac/Linux Hermes）
 
@@ -37,39 +34,21 @@ Windows 端读写职责清晰分离：
 git clone git@github.com:learn1001/wchat-hermes-plugins.git
 cd wchat-hermes-plugins
 
-# 推荐方式（uv）：包含 windows_sender + wxexport_reader（内置 wxexport 读端）
+# 一次性安装 Bridge Core + 内嵌 wxexport 读端 + Win32/UIA 写端依赖
 uv venv .venv
 uv pip install --python .venv\Scripts\python.exe -e ".[windows-wxexport]"
-
-# 若仅使用外部 chatlog 读端，可只装写端依赖：
-# uv pip install --python .venv\Scripts\python.exe -e ".[windows]"
 ```
 
 ---
 
-## 3. 消息读端说明（默认内置 `wxexport_reader`）
+## 3. 内嵌微信 4.x 读端说明
 
-### 方案 A（默认推荐 · 微信 4.2.x）：内置 `wxexport_reader`（HTTP `5035`）
+Windows 端由 `Bridge Core` 直接在进程内托管 `wxexport`（基于 PyPI `wxexport >= 0.2.5`），无需单独启动任何读端进程：
 
-Windows 端默认使用仓库内置的 **`wxexport_reader`**（基于 PyPI `wxexport >= 0.2.5`），无需安装额外外部 GUI 软件：
-
-1. 已通过上一步 `.[windows-wxexport]` 安装 `wxexport`（或单独运行 `pip install wxexport`）。
-2. 保持微信 PC 客户端登录并运行；`wxexport_reader` 会自动发现微信数据目录，也可在 `.env` 中通过 `WXEXPORT_WECHAT_ROOT`（如 `E:\xwechat_files`）和 `WXEXPORT_ACCOUNT` 显式指定。
-3. 密钥与解密缓存仅写入当前用户本地目录 `%LOCALAPPDATA%\Hermes\wxexport-reader\`，原始微信数据库严格只读打开、绝不修改；每次查询前自动检测并合并 WAL 增量。
-4. 仅监听 `127.0.0.1:5035`，启动时由 `.\scripts\win_stack.ps1 start` 自动拉起，也可单独执行 `.\.venv\Scripts\python.exe -m wxexport_reader` 调试。
-
-### 方案 B（备选，仅限已有归档 / 社区 Fork）：Go `chatlog`（HTTP `5030`）
-
-> 原 `sjzar/chatlog` 仓库已被作者下线；仅当本地已有历史 `chatlog.exe` 二进制或兼容当前微信版本的社区 Fork 时使用此方案，否则请直接使用上方默认 **方案 A（`wxexport_reader`）**。
-
-1. 将 `chatlog.exe` 放到 `PATH` 中或放到本仓库的 `.build\tools\chatlog.exe`。
-2. 在 PowerShell 中提取密钥、解密数据库并启动 HTTP 服务：
-   ```powershell
-   chatlog key
-   chatlog decrypt
-   chatlog server   # 默认监听 http://127.0.0.1:5030
-   ```
-3. 后续在 `.env` 设置 `WCHAT_WINDOWS_READ_BACKEND=chatlog`，或启动时传 `-ReadBackend chatlog`。
+1. 启动 `Bridge Core` 后，若 `Weixin.exe` 尚未运行，后台每隔 `2.5s`（可通过 `WINDOWS_WAIT_WECHAT_INTERVAL_MS` 调整）静默等待，不占资源、不刷错误日志；
+2. 检测到微信运行并登录后，自动发现微信数据目录（也可在 `.env` 中通过 `WXEXPORT_WECHAT_ROOT` 如 `E:\xwechat_files` 和 `WXEXPORT_ACCOUNT` 显式指定）；
+3. 密钥与解密缓存仅写入当前用户本地目录 `%LOCALAPPDATA%\Hermes\wxexport-reader\`，原始微信数据库严格只读打开、绝不修改；每次轮询自动检测并合并 WAL 增量；
+4. 若微信中途关闭、重启或换号重登，自动退回 `waiting_for_wechat` 并在微信再次上线后无缝重捕密钥恢复。
 
 ---
 

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from wxexport_reader.__main__ import main as reader_main
 from wxexport_reader.backend import LiveWxExportBackend
-from wxexport_reader.models import ReaderHealth
+from wxexport_reader.models import ReaderConfig, ReaderHealth
 from wxexport_reader.parser import (
     PlainSQLiteReader,
     clean_message_content,
@@ -309,6 +309,19 @@ def test_wal_fingerprint_invalidation_error_classification_and_loopback_guard(tm
         account_hint="wxid_new_c3f4",
     )
     assert resolved == modern_dir
+
+    # When WeChat process is not running yet, LiveWxExportBackend quietly returns status='waiting' (no crash)
+    waiting_backend = LiveWxExportBackend(
+        ReaderConfig(cache_dir=tmp_path / "cache_wait", min_refresh_interval_s=0.0),
+        process_pids_fn=lambda: [],
+        require_wechat_process=True,
+    )
+    h_wait = waiting_backend.health()
+    assert h_wait.status == "waiting"
+    assert h_wait.wechat_running is False
+    assert h_wait.database_ready is False
+    assert h_wait.error_code == "WECHAT_PROCESS_NOT_FOUND"
+    waiting_backend.close()
 
     # Security: refuse non-loopback host bind
     monkeypatch.setenv("WXEXPORT_READER_HOST", "0.0.0.0")

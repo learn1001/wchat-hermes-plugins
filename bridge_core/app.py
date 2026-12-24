@@ -7,6 +7,7 @@ import hmac
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -16,6 +17,7 @@ from bridge_core.audit import AuditLogger
 from bridge_core.config import BridgeConfig, load_bridge_config, validate_sessions
 from bridge_core.drivers.base import PlatformDriver
 from bridge_core.drivers._weflow_common import is_self_sender
+from bridge_core.drivers.linux import LinuxDriver
 from bridge_core.drivers.macos import MacOSDriver
 from bridge_core.drivers.synthetic import SyntheticDriver
 from bridge_core.drivers.windows import WindowsDriver
@@ -76,19 +78,38 @@ class BridgeRuntime:
                 window_title_strict=config.driver.macos.window_title_strict,
             )
         if dtype == "windows":
+            wcfg = config.driver.windows
             return WindowsDriver(
-                read_backend=config.driver.windows.read_backend,
-                wxexport_http_url=config.driver.windows.wxexport_http_url,
-                wxexport_poll_interval_ms=config.driver.windows.wxexport_poll_interval_ms,
-                chatlog_http_url=config.driver.windows.chatlog_http_url,
-                chatlog_poll_interval_ms=config.driver.windows.chatlog_poll_interval_ms,
-                sender_url=config.driver.windows.sender_url,
-                sender_token=config.driver.windows.sender_token,
+                wxexport_poll_interval_ms=wcfg.wxexport_poll_interval_ms,
+                wait_wechat_interval_ms=wcfg.wait_wechat_interval_ms,
+                wechat_root=Path(wcfg.wechat_root) if wcfg.wechat_root else None,
+                account=wcfg.account or None,
                 my_wxid=config.my_wxid,
                 display_name=config.my_display_name,
                 aliases=config.my_aliases or [config.my_display_name],
                 subscribed_sessions=[b.session_id for b in config.sessions if b.allow_read],
-                window_title_strict=config.driver.windows.window_title_strict,
+                window_title_strict=wcfg.window_title_strict,
+                detached_only=wcfg.detached_only,
+                idle_threshold_ms=wcfg.idle_threshold_ms,
+                idle_wait_max_ms=wcfg.idle_wait_max_ms,
+                restore_focus=wcfg.restore_focus,
+                restore_clipboard=wcfg.restore_clipboard,
+                auto_prepare=wcfg.auto_prepare,
+            )
+        if dtype == "linux":
+            return LinuxDriver(
+                read_backend=config.driver.linux.read_backend,
+                reader_http_url=config.driver.linux.reader_http_url,
+                reader_poll_interval_ms=config.driver.linux.reader_poll_interval_ms,
+                chatlog_http_url=config.driver.linux.chatlog_http_url,
+                chatlog_poll_interval_ms=config.driver.linux.chatlog_poll_interval_ms,
+                sender_url=config.driver.linux.sender_url,
+                sender_token=config.driver.linux.sender_token,
+                my_wxid=config.my_wxid,
+                display_name=config.my_display_name,
+                aliases=config.my_aliases or [config.my_display_name],
+                subscribed_sessions=[b.session_id for b in config.sessions if b.allow_read],
+                window_title_strict=config.driver.linux.window_title_strict,
             )
         return SyntheticDriver(
             my_wxid=config.my_wxid,
@@ -193,15 +214,7 @@ class BridgeRuntime:
                     len(members),
                 )
 
-    async def start(self) -> None:
-        try:
-            self.store.prune_old_records()
-        except Exception as exc:
-            logger.debug("Store startup prune skipped: %s", exc)
-        await self.driver.start()
-        await self._resolve_session_bindings()
-        await self._log_group_nicknames()
-        # Seed baseline cursors for allowlisted sessions when no cursor is persisted yet.
+    async def _seed_baseline_cursors(self) -> None:
         for binding in self.guard.list_bindings():
             if not binding.allow_read or self.store.get_cursor(binding.session_id) is not None:
                 continue
@@ -211,25 +224,80 @@ class BridgeRuntime:
                     self.store.seed_cursor_if_absent(recent[-1])
             except Exception:
                 pass
+
+    def _schedule_prepare_send_targets(self) -> None:
+        prepare_fn = getattr(self.driver, "prepare_send_targets", None)
+        if not callable(prepare_fn):
+            return
+        send_targets = [
+            {"target": b.search_target, "expectedWindowTitle": b.resolved_window_title()}
+            for b in self.guard.list_bindings()
+            if b.allow_send
+        ]
+        if not send_targets:
+            return
+        if self._prepare_task and not self._prepare_task.done():
+            return
+
+        async def _run_prepare() -> None:
+            try:
+                await prepare_fn(send_targets)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Background send-target preparation failed: %s", exc)
+
+        self._prepare_task = asyncio.create_task(_run_prepare())
+
+    async def _on_driver_lifecycle_change(self, ready: bool, state: str, detail: str) -> None:
+        if ready:
+            await self._resolve_session_bindings()
+            await self._log_group_nicknames()
+            await self._seed_baseline_cursors()
+            self._schedule_prepare_send_targets()
+            await self.event_bus.publish(
+                "status_change",
+                {"online": True, "state": state, "wechat_running": True, "detail": detail},
+            )
+        else:
+            await self.event_bus.publish(
+                "status_change",
+                {"online": False, "state": state, "wechat_running": False, "detail": detail},
+            )
+
+    async def start(self) -> None:
+        try:
+            self.store.prune_old_records()
+        except Exception as exc:
+            logger.debug("Store startup prune skipped: %s", exc)
+
+        set_cb = getattr(self.driver, "set_lifecycle_callback", None)
+        if callable(set_cb):
+            set_cb(self._on_driver_lifecycle_change)
+
+        await self.driver.start()
+
+        # If driver exposes lifecycle state (e.g. embedded WindowsDriver) and is currently waiting
+        # for WeChat to launch, skip startup queries quietly; the watcher will trigger full init once ready.
+        lifecycle_fn = getattr(self.driver, "get_lifecycle_info", None)
+        lifecycle = lifecycle_fn() if callable(lifecycle_fn) else None
+        driver_ready_now = lifecycle is None or lifecycle.get("state") == "ready"
+
+        if driver_ready_now:
+            await self._resolve_session_bindings()
+            await self._log_group_nicknames()
+            await self._seed_baseline_cursors()
+        else:
+            logger.info(
+                "Bridge Core started in %s mode (%s); waiting for WeChat to become ready",
+                lifecycle.get("state"),
+                lifecycle.get("detail") or "WeChat not detected yet",
+            )
+
         await self.driver.subscribe_events(self.handle_driver_message)
 
-        prepare_fn = getattr(self.driver, "prepare_send_targets", None)
-        if callable(prepare_fn):
-            send_targets = [
-                {"target": b.search_target, "expectedWindowTitle": b.resolved_window_title()}
-                for b in self.guard.list_bindings()
-                if b.allow_send
-            ]
-            if send_targets:
-                async def _run_prepare() -> None:
-                    try:
-                        await prepare_fn(send_targets)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        logger.warning("Background send-target preparation failed: %s", exc)
-
-                self._prepare_task = asyncio.create_task(_run_prepare())
+        if driver_ready_now:
+            self._schedule_prepare_send_targets()
 
     async def stop(self) -> None:
         if self._prepare_task and not self._prepare_task.done():
@@ -312,13 +380,42 @@ def create_app(config: Optional[BridgeConfig] = None, driver: Optional[PlatformD
     @app.get("/v1/health")
     async def health() -> dict[str, Any]:
         status = await runtime.driver.get_account_status()
-        return {
+        lifecycle_fn = getattr(runtime.driver, "get_lifecycle_info", None)
+        lifecycle = lifecycle_fn() if callable(lifecycle_fn) else None
+        state = (
+            str(lifecycle.get("state"))
+            if isinstance(lifecycle, dict) and lifecycle.get("state")
+            else ("ready" if status.online else "degraded")
+        )
+        wechat_running = (
+            bool(lifecycle.get("wechat_running"))
+            if isinstance(lifecycle, dict) and "wechat_running" in lifecycle
+            else status.online
+        )
+        detail = str(lifecycle.get("detail") or "") if isinstance(lifecycle, dict) else ""
+        resp: dict[str, Any] = {
             "status": "ok",
             "platform": status.platform,
             "online": status.online,
+            "state": state,
+            "wechat_running": wechat_running,
             "kill_switch_active": runtime.guard.kill_switch_active,
             "max_event_seq": runtime.store.get_max_event_seq(),
         }
+        if detail:
+            resp["detail"] = detail
+        return resp
+
+    @app.get("/v1/admin/discover-sessions", dependencies=[Depends(require_token)])
+    async def discover_sessions(
+        keyword: str = "",
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> dict[str, Any]:
+        try:
+            sessions = await runtime.driver.list_sessions(keyword=keyword, limit=limit)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"WeChat read backend not ready: {exc}") from exc
+        return {"count": len(sessions), "sessions": sessions}
 
     @app.get("/v1/account", dependencies=[Depends(require_token)])
     async def get_account() -> dict[str, Any]:
