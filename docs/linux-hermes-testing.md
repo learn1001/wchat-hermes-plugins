@@ -21,7 +21,7 @@
 
 | 服务 | 默认监听 | 职责 |
 | --- | --- | --- |
-| `linux_reader` | `127.0.0.1:5037` | 本地只读 HTTP 读端，兼容 `chatlog` 契约，支持明文镜像、外部解密命令与 `sqlcipher` 密钥三种模式 |
+| `linux_reader` | `127.0.0.1:5037` | 本地只读 HTTP 读端，兼容 `chatlog` 契约，支持本地目录、外部同步命令与本地配置数据源三种模式 |
 | `linux_sender` | `127.0.0.1:5036` | 本地 X11 写端，含进程归属校验、前景激活复核、WID 钉死、独立窗口自动弹出与优先直发、焦点/剪贴板恢复 |
 | `bridge_core` | `127.0.0.1:18790` | 统一 REST/WS、SQLite WAL 游标与去重、白名单、串行发送队列、ACK 状态机、Kill Switch |
 
@@ -90,13 +90,12 @@ MY_WXID=wxid_your_bot
 # Linux 读端（三选一）
 WCHAT_LINUX_READ_BACKEND=linux_reader
 LINUX_READER_HTTP_URL=http://127.0.0.1:5037
-# 模式 1：已有解密明文目录（含 db_storage/message/message_0.db）
+# 模式 1：已有本地可读数据目录（含 db_storage/message/message_0.db）
 LINUX_READER_PLAIN_DIR=
-# 模式 2：配置外部解密命令（支持 {src_root} {plain_dir} {keys_file} 占位符）
-# 例如调用 extract-wechat-messages-linux / wechat_decrypt_go / wxkit
+# 模式 2：配置外部数据同步命令（支持 {src_root} {plain_dir} {keys_file} 占位符）
 LINUX_READER_WECHAT_ROOT=
 LINUX_READER_DECRYPT_CMD=
-# 模式 3：配合 keys.json 使用 sqlcipher CLI 自动按 WAL 变化增量解密（只读源库）
+# 模式 3：指定本地数据源配置文件，按 WAL 变化自动增量同步（严格只读源目录）
 LINUX_READER_KEYS_FILE=
 
 # Linux X11 写端
@@ -142,7 +141,7 @@ hermes gateway run
 
 | 现象 / 错误 | 原因 | 处理方式 |
 | --- | --- | --- |
-| `5037/health` 返回 `DATA_DIR_NOT_FOUND` 或 `DECRYPT_OR_KEY_ERROR` | 未配置 `LINUX_READER_PLAIN_DIR` / `LINUX_READER_DECRYPT_CMD` / `LINUX_READER_KEYS_FILE`，或 `message_0.db` 仍为密文 | 确认已导出解密目录或有效 4.x `keys.json` 并安装 `sqlcipher` |
+| `5037/health` 返回 `DATA_DIR_NOT_FOUND` 或本地数据读取异常 | 未配置 `LINUX_READER_PLAIN_DIR` / `LINUX_READER_DECRYPT_CMD` / `LINUX_READER_KEYS_FILE`，或目标目录尚不可读 | 确认已正确配置可读本地数据目录或同步命令并安装所需本地依赖 |
 | `5036/health` 返回 `desktop_locked: true` | `DISPLAY` 不可达或锁屏程序处于激活状态 | 检查 `LINUX_SENDER_DISPLAY`（如 `:0` / `:1`）、`xhost +local:` 权限与锁屏状态 |
 | 发送返回 `503 WECHAT_FOREGROUND_FAILED` | `xdotool windowactivate` 未能将目标 WID 切到前景 | 检查窗口管理器焦点保护策略（Focus Stealing Prevention），在容器/专用桌面中建议关闭焦点抢占拦截 |
 | 发送返回 `422 WINDOW_TITLE_UNVERIFIABLE` | 主窗口模式下缺少截图或 OCR 工具 | 安装 `imagemagick`（`import`）与 `tesseract-ocr` + `tesseract-ocr-chi-sim`（或 `rapidocr-onnxruntime`），或保持目标群在独立窗口中打开 |

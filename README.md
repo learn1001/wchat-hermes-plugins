@@ -39,7 +39,7 @@ flowchart LR
     HP["Hermes Platform Plugin<br/>(weixin_bridge)"]
     HA["Hermes Agent"]
 
-    WC -->|"读取解密消息/推送"| READ
+    WC -->|"本地只读消息同步"| READ
     READ -->|"标准化事件/回声确认"| BC
     BC -->|"唯一目标校验 + UI 发送"| WRITE
     WRITE -->|"AX / UIA 模拟输入"| WC
@@ -58,7 +58,7 @@ flowchart LR
 | **Phase 1** | Bridge Core + TypeSafe Gate + Hermes Plugin | 已完成 | 完成核心桥接、群聊门控、Hermes 插件及单测/集成测试 |
 | **Phase 2** | Windows 单进程客户端适配 | 代码已完成 | `Bridge Core` 同进程内嵌 `wxexport`（微信 4.2.x 只读解析 + 微信进程未启动持续等待/重启自恢复状态机）与 `Win32/UIA` 写端（独立窗口优先 + `AttachThreadInput` 前景复核），Windows 端只需启动单一 `Bridge Core` 进程 |
 | **Phase 3** | WeChat MCP Server | 规划中 | 基于 Bridge Core 封装标准 MCP Server 与通用 Webhook/WS 适配 |
-| **Phase 4** | Linux 桌面与容器化部署 | 代码已完成 | 内置 `linux_sender`（X11 进程归属校验 + 独立窗口直发 + Header OCR）、`linux_reader`（复用 4.x `PlainSQLiteReader`，支持明文镜像/解密命令/`sqlcipher`）、`LinuxDriver`、`scripts/linux_stack.sh` 与 `docker/docker-compose.linux.yml` |
+| **Phase 4** | Linux 桌面与容器化部署 | 代码已完成 | 内置 `linux_sender`（X11 进程归属校验 + 独立窗口直发 + Header OCR）、`linux_reader`（复用 4.x `PlainSQLiteReader`，支持本地目录/外部适配命令/本地只读数据源）、`LinuxDriver`、`scripts/linux_stack.sh` 与 `docker/docker-compose.linux.yml` |
 
 ---
 
@@ -86,13 +86,13 @@ flowchart LR
 │   ├── backend.py                      # 锁屏/RDP检测、独立窗口直发、AttachThreadInput 前景复核与 UIA 发送
 │   └── executor.py                     # 串行 UI 准备与三级路由发送执行器
 ├── wxexport_reader/                    # Windows 内嵌读端模块（由 Bridge Core 同进程调用，适配微信 4.2.x）
-│   ├── parser.py                       # 明文 SQLite / ext_buffer protobuf 解析与消息标准化（Linux 复用）
-│   └── backend.py                      # Weixin.exe 进程存活等待、密钥缓存、WAL 增量合并与重启自恢复
+│   ├── parser.py                       # 本地 SQLite / ext_buffer protobuf 解析与消息标准化（Linux 复用）
+│   └── backend.py                      # Weixin.exe 进程存活等待、本地只读缓存、WAL 增量同步与重启自恢复
 ├── linux_sender/                       # Linux X11 自包含写端服务（xdotool + xprop + xclip + OCR）
 │   ├── backend.py                      # X11 锁屏检测、进程归属校验、独立窗口直发与焦点/剪贴板恢复
 │   └── server.py                       # HTTP 服务（127.0.0.1:5036，GET /health, POST /prepare, POST /send）
 ├── linux_reader/                       # Linux 本地只读 HTTP 读端（复用 4.x PlainSQLiteReader）
-│   ├── backend.py                      # 明文镜像 / 外部解密命令 / sqlcipher WAL 增量刷新
+│   ├── backend.py                      # 本地目录 / 外部同步命令 / WAL 增量刷新
 │   └── server.py                       # 回环 HTTP 服务（127.0.0.1:5037，兼容 chatlog 契约）
 ├── docker/
 │   └── docker-compose.linux.yml        # linuxserver/weixin 容器化部署模板（Selkies Web 远程扫码）
@@ -201,7 +201,7 @@ macOS 联调需配合辅助功能（Accessibility）权限、WeFlow 读端及 `W
 ### 5. Windows 端启动与联调（单进程模式）
 
 Windows 相关代码**全部位于本仓库内，零依赖 macOS 第三方仓库**，且读写两端均已内嵌进单一 **`Bridge Core` 进程（`127.0.0.1:18790`）**：
-- **内嵌读端（`wxexport`）**：同进程监测 `Weixin.exe` 存活、提取密钥并只读解密微信 4.2.x 本地库（自动合并 WAL 增量）；**微信尚未启动或重启时自动持续静默等待（`state: "waiting_for_wechat"`），上线即自动恢复**。
+- **内嵌读端（`wxexport`）**：同进程监测 `Weixin.exe` 存活并以只读方式同步微信 4.2.x 本地消息与 WAL 增量；**微信尚未启动或重启时自动持续静默等待（`state: "waiting_for_wechat"`），上线即自动恢复**。
 - **内嵌写端（`Win32/UIA`）**：同进程执行锁屏检测、独立聊天窗口自动准备与直发、`AttachThreadInput` 前景复核、句柄钉死以及焦点/剪贴板自动恢复。
 
 PowerShell 一键管理命令（仅启动单一 `bridge_core` 进程）：
