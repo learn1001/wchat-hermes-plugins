@@ -9,7 +9,7 @@
 ## 核心特性
 
 - **独立 Hermes 平台插件（`weixin-bridge`）**
-  - 实现标准 `BasePlatformAdapter`，以 `weixin_bridge` 平台名称注册到 Hermes Gateway，不与官方 `weixin` 插件冲突。
+  - 实现标准 `BasePlatformAdapter`，以 `weixin_bridge` 平台名称注册到 Hermes Gateway，不与官方 `weixin` 插件冲突；支持**文本、图片（本地文件/URL）与文档附件**原生发送。
   - 注册 3 个作用域限定在 `weixin_bridge` 的只读辅助工具：
     - `weixin_bridge_list_sessions`：列出会话白名单与可读写状态
     - `weixin_bridge_get_messages`：拉取最近消息历史

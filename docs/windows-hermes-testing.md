@@ -11,8 +11,8 @@ Windows 端采用**单进程内嵌架构**（仅需启动 `Bridge Core` 一个�
 
 | 组件 | 默认端口 | 所在位置 | 职责 |
 | --- | --- | --- | --- |
-| **`Bridge Core`**（单进程核心） | `18790` | 本仓库内置 | 同进程内嵌 **`wxexport` 读端**（进程存活监测、本地只读消息解析与 WAL 增量同步）+ **`Win32/UIA` 写端**（独立窗口直发、`AttachThreadInput` 前景复核、空闲等待与焦点/剪贴板恢复）+ 白名单、串行队列、回声 ACK 与事件总线 |
-| **Hermes `weixin-bridge` 插件** | — | 本仓库内置 | 接入 Hermes Gateway + TypeSafe AI 群聊意图门控 + 3 个只读工具 |
+| **`Bridge Core`**（单进程核心） | `18790` | 本仓库内置 | 同进程内嵌 **`wxexport` 读端**（进程存活监测、本地只读消息解析与 WAL 增量同步）+ **`Win32/UIA` 写端**（文本与图片/文件 `CF_HDROP` 发送、独立窗口直发、`AttachThreadInput` 前景复核、空闲等待与焦点/剪贴板恢复）+ 白名单、串行队列、回声 ACK 与事件总线 |
+| **Hermes `weixin-bridge` 插件** | — | 本仓库内置 | 接入 Hermes Gateway（支持文本、图片与文档附件发送）+ TypeSafe AI 群聊意图门控 + 3 个只读工具 |
 
 > **微信生命周期自动等待**：可以先启动 `Bridge Core` 和 Hermes，再打开登录微信。微信未启动时 `Bridge Core` 不会退出也不会刷报错，`/v1/health` 返回 `state: "waiting_for_wechat"`；一旦检测到 `Weixin.exe` 启动并登录完成，自动完成本地只读数据源初始化，并补跑会话绑定解析、基线游标锚定、群昵称刷新与独立窗口自动准备。
 

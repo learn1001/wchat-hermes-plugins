@@ -345,6 +345,40 @@ class BridgeStore:
                 return self._row_to_delivery(row)
             return None
 
+    def match_awaiting_file_delivery(
+        self,
+        session_id: str,
+        msg_kind: MessageKind,
+        *,
+        msg_timestamp: Optional[int] = None,
+        max_skew_seconds: int = 120,
+    ) -> Optional[DeliveryRecord]:
+        """Find the oldest SENDING or AWAITING_ACK file/image delivery matching a media self-echo."""
+        if msg_kind not in {
+            MessageKind.IMAGE,
+            MessageKind.FILE,
+            MessageKind.LINK,
+            MessageKind.VIDEO,
+            MessageKind.OTHER,
+        }:
+            return None
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM deliveries WHERE session_id = ? AND kind = 'file' AND state IN (?, ?) "
+                "ORDER BY created_at ASC",
+                (session_id, DeliveryState.SENDING.value, DeliveryState.AWAITING_ACK.value),
+            ).fetchall()
+            for row in rows:
+                created_at = int(row["created_at"])
+                if msg_timestamp and msg_timestamp > 0:
+                    if abs(msg_timestamp - created_at) > max_skew_seconds:
+                        continue
+                chash = str(row["content_hash"] or "")
+                if chash == "media:image" and msg_kind != MessageKind.IMAGE:
+                    continue
+                return self._row_to_delivery(row)
+            return None
+
     def get_max_event_seq(self) -> int:
         with self._lock:
             row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event_log").fetchone()

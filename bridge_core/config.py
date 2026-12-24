@@ -139,6 +139,11 @@ def load_bridge_config(
         cfg.server.db_path = os.environ["WCHAT_DB_PATH"].strip()
     if os.getenv("WCHAT_AUDIT_DIR"):
         cfg.server.audit_log_dir = os.environ["WCHAT_AUDIT_DIR"].strip()
+    if os.getenv("BRIDGE_ALLOW_FILE_ROOTS"):
+        raw_roots = os.environ["BRIDGE_ALLOW_FILE_ROOTS"].replace(",", os.pathsep)
+        extra_roots = [item.strip() for item in raw_roots.split(os.pathsep) if item.strip()]
+        if extra_roots:
+            cfg.send_policy.allow_file_roots = list(dict.fromkeys([*cfg.send_policy.allow_file_roots, *extra_roots]))
     if os.getenv("WECHATBRIDGE_API_TOKEN"):
         cfg.driver.macos.wechatbridge_token = os.environ["WECHATBRIDGE_API_TOKEN"].strip()
     if os.getenv("WXEXPORT_WECHAT_ROOT"):

@@ -184,7 +184,7 @@ async def test_macos_weflow_bridge_e2e(tmp_path: Path) -> None:
     bridge_task = None
     try:
         # Wait for WeFlow /health and mock WeChatBridge readiness
-        async with httpx.AsyncClient() as hc:
+        async with httpx.AsyncClient(trust_env=False) as hc:
             for _ in range(40):
                 try:
                     r = await hc.get(f"http://127.0.0.1:{wf_http_port}/health")
@@ -233,7 +233,7 @@ async def test_macos_weflow_bridge_e2e(tmp_path: Path) -> None:
         bridge_server = uvicorn.Server(uv_cfg)
         bridge_task = asyncio.create_task(bridge_server.serve())
 
-        async with httpx.AsyncClient() as hc:
+        async with httpx.AsyncClient(trust_env=False) as hc:
             for _ in range(40):
                 try:
                     r = await hc.get(f"http://127.0.0.1:{bridge_port}/v1/health")
@@ -274,7 +274,7 @@ async def test_macos_weflow_bridge_e2e(tmp_path: Path) -> None:
             assert "真实新消息" in evt["payload"]["content"]
 
             # 5. Send outbound reply -> WeChatBridge mock writes self-echo -> Bridge Core confirms!
-            async with httpx.AsyncClient() as hc:
+            async with httpx.AsyncClient(trust_env=False) as hc:
                 r_send = await hc.post(
                     f"http://127.0.0.1:{bridge_port}/v1/messages/send-text",
                     headers={"X-Bridge-Token": "e2e_token"},

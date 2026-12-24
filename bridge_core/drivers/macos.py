@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 import httpx
@@ -93,7 +94,7 @@ class MacOSDriver:
                 "read_history": read_ok,
                 "realtime_push": self._ws_connected,
                 "send_text": send_ok,
-                "send_file": False,
+                "send_file": send_ok,
                 "window_title_check": self.window_title_strict,
             },
         )
@@ -232,4 +233,20 @@ class MacOSDriver:
             retryable=False,
             error_code=err_code,
             error_message=body[:240],
+        )
+
+    async def verify_and_send_file(
+        self,
+        session_id: str,
+        search_target: str,
+        expected_window_title: Optional[str],
+        file_path: str,
+    ) -> DriverSendOutcome:
+        """Send an image/file via macOS WeChatBridge (passing absolute path in text activates file paste)."""
+        resolved = str(Path(file_path).resolve())
+        return await self.verify_and_send_text(
+            session_id=session_id,
+            search_target=search_target,
+            expected_window_title=expected_window_title,
+            text=resolved,
         )

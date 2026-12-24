@@ -35,6 +35,7 @@ _PW_RENDERFULLCONTENT = 0x00000002
 _SRCCOPY = 0x00CC0020
 _DIB_RGB_COLORS = 0
 _CF_UNICODETEXT = 13
+_CF_HDROP = 15
 _GMEM_MOVEABLE = 0x0002
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -51,6 +52,16 @@ _GROUP_COUNT_SUFFIX_RE = re.compile(r"^\s*[\(（]\s*\d+\s*[\)）]\s*$")
 _EXCLUDED_HEADER_CONTROL_TYPES = frozenset({"EditControl", "DocumentControl", "ComboBoxControl"})
 _CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 _PAREN_SPACE_RE = re.compile(r"\s*([\(（])\s*(\d+)\s*([\)）])\s*$")
+
+
+def _build_hdrop_payload(file_paths: list[str]) -> bytes:
+    """Build a Win32 DROPFILES (CF_HDROP, Unicode UTF-16LE) buffer for clipboard file/image pasting."""
+    if not file_paths:
+        raise ValueError("file_paths must not be empty")
+    # DROPFILES struct: DWORD pFiles (20), POINT pt (0,0), BOOL fNC (0), BOOL fWide (1)
+    header = struct.pack("<5I", 20, 0, 0, 0, 1)
+    body = b"".join(str(p).encode("utf-16-le") + b"\x00\x00" for p in file_paths) + b"\x00\x00"
+    return header + body
 
 
 @dataclass(frozen=True)
@@ -2170,8 +2181,42 @@ class Win32UIABackend:
         if self.post_send_restore_delay_s > 0:
             time.sleep(self.post_send_restore_delay_s)
 
-    def _set_clipboard_text(self, text: str, *, mark_modified: bool = True) -> None:
-        data = text.encode("utf-16-le") + b"\x00\x00"
+    @_with_com_thread
+    def paste_and_send_file(self, file_path: str, *, expected_hwnd: int = 0) -> None:
+        resolved = Path(file_path).resolve()
+        if not resolved.is_file():
+            raise PrePasteGuardError("FILE_NOT_FOUND", f"File does not exist: {file_path}")
+        win = self._get_active_chat_window() or self._get_cached_window() or self._find_wechat_window()
+        if win is None:
+            raise RuntimeError("WeChat window not found")
+        hwnd = self._get_active_chat_hwnd() or self._window_hwnd(win)
+        if expected_hwnd and hwnd != expected_hwnd:
+            raise PrePasteGuardError(
+                "WINDOW_HANDLE_MISMATCH",
+                f"Active WeChat HWND={hwnd} does not match verified HWND={expected_hwnd}; aborted before file paste",
+            )
+        if hwnd:
+            ready, fg_hwnd, err_code = self._is_window_foreground_ready(hwnd)
+            if not ready:
+                raise PrePasteGuardError(
+                    err_code,
+                    f"WeChat window HWND={hwnd} lost foreground focus before file paste (actual_foreground_hwnd={fg_hwnd})",
+                )
+        self._set_clipboard_file(str(resolved))
+        if hwnd:
+            ready, fg_hwnd, err_code = self._is_window_foreground_ready(hwnd)
+            if not ready:
+                raise PrePasteGuardError(
+                    err_code,
+                    f"WeChat window HWND={hwnd} lost foreground focus immediately before Ctrl+V (actual_foreground_hwnd={fg_hwnd})",
+                )
+        win.SendKeys("{Ctrl}v")
+        time.sleep(max(self.paste_delay_s, 0.5))
+        win.SendKeys("{Enter}")
+        if self.post_send_restore_delay_s > 0:
+            time.sleep(self.post_send_restore_delay_s)
+
+    def _set_clipboard_bytes(self, fmt: int, data: bytes, *, mark_modified: bool = True) -> None:
         if not self._user32.OpenClipboard(None):
             raise RuntimeError("OpenClipboard failed")
         try:
@@ -2187,7 +2232,7 @@ class Win32UIABackend:
                 ctypes.memmove(ptr, data, len(data))
             finally:
                 self._kernel32.GlobalUnlock(hmem)
-            if not self._user32.SetClipboardData(_CF_UNICODETEXT, hmem):
+            if not self._user32.SetClipboardData(fmt, hmem):
                 self._kernel32.GlobalFree(hmem)
                 raise RuntimeError("SetClipboardData failed")
             if mark_modified:
@@ -2196,3 +2241,12 @@ class Win32UIABackend:
                     ctx.clipboard_modified = True
         finally:
             self._user32.CloseClipboard()
+
+    def _set_clipboard_text(self, text: str, *, mark_modified: bool = True) -> None:
+        data = text.encode("utf-16-le") + b"\x00\x00"
+        self._set_clipboard_bytes(_CF_UNICODETEXT, data, mark_modified=mark_modified)
+
+    def _set_clipboard_file(self, file_path: str, *, mark_modified: bool = True) -> None:
+        resolved = str(Path(file_path).resolve())
+        payload = _build_hdrop_payload([resolved])
+        self._set_clipboard_bytes(_CF_HDROP, payload, mark_modified=mark_modified)

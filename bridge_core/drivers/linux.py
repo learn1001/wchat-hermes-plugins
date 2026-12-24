@@ -194,7 +194,7 @@ class LinuxDriver:
                 "realtime_push": self._realtime_connected,
                 "send_text": send_ok,
                 "desktop_unlocked": not desktop_locked,
-                "send_file": False,
+                "send_file": send_ok,
                 "window_title_check": self.window_title_strict,
             },
         )
@@ -387,6 +387,68 @@ class LinuxDriver:
             body.get("executed") is None
             or body.get("error_code") == "UI_STATE_UNKNOWN"
             or (resp.status_code >= 500 and resp.status_code != 503)
+        ):
+            return DriverSendOutcome(
+                executed=False,
+                uncertain=True,
+                retryable=False,
+                error_code=str(body.get("error_code") or f"HTTP_{resp.status_code}"),
+                error_message=str(body.get("detail") or resp.text)[:240],
+            )
+
+        return DriverSendOutcome(
+            executed=False,
+            retryable=resp.status_code in {503},
+            error_code=str(body.get("error_code") or f"HTTP_{resp.status_code}"),
+            error_message=str(body.get("detail") or resp.text)[:240],
+        )
+
+    async def verify_and_send_file(
+        self,
+        session_id: str,
+        search_target: str,
+        expected_window_title: Optional[str],
+        file_path: str,
+    ) -> DriverSendOutcome:
+        _ = session_id
+        payload: dict[str, Any] = {"target": search_target, "filePath": file_path}
+        if expected_window_title and self.window_title_strict:
+            payload["expectedWindowTitle"] = expected_window_title
+        try:
+            resp = await self._http.post(
+                f"{self.sender_url}/send-file",
+                json=payload,
+                headers=self._sender_headers(),
+                timeout=httpx.Timeout(30.0, connect=3.0),
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            return DriverSendOutcome(
+                executed=False,
+                retryable=True,
+                error_code="LINUX_SENDER_UNREACHABLE",
+                error_message=str(exc),
+            )
+        except httpx.RequestError as exc:
+            return DriverSendOutcome(
+                executed=False,
+                uncertain=True,
+                retryable=False,
+                error_code="LINUX_SENDER_TIMEOUT_UNKNOWN",
+                error_message=str(exc),
+            )
+
+        try:
+            body = resp.json()
+        except Exception:
+            body = {"detail": resp.text}
+
+        if resp.status_code == 200 and body.get("executed") is True:
+            return DriverSendOutcome(executed=True)
+
+        if (
+            body.get("executed") is None
+            or body.get("error_code") == "UI_STATE_UNKNOWN"
+            or (resp.status_code >= 500 and resp.status_code not in {501, 503})
         ):
             return DriverSendOutcome(
                 executed=False,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from typing import Any, AsyncIterator, Optional
@@ -96,6 +97,55 @@ class BridgeClient:
             params={"wait_ack": "true" if wait_ack else "false"},
             json=payload,
             timeout=httpx.Timeout(45.0, connect=3.0),
+        )
+        if resp.status_code >= 400:
+            try:
+                err = resp.json()
+            except Exception:
+                err = {"detail": resp.text}
+            return {
+                "state": "failed",
+                "error_code": err.get("error_code") or f"HTTP_{resp.status_code}",
+                "error_message": err.get("detail") or resp.text,
+            }
+        return resp.json()
+
+    async def send_file(
+        self,
+        session_id: str,
+        *,
+        file_path: Optional[str] = None,
+        content_bytes: Optional[bytes] = None,
+        filename: Optional[str] = None,
+        media_type: str = "auto",
+        idempotency_key: Optional[str] = None,
+        wait_ack: bool = True,
+    ) -> dict[str, Any]:
+        key = idempotency_key or f"hermes_f_{uuid.uuid4().hex}"
+        payload: dict[str, Any] = {
+            "session_id": session_id,
+            "media_type": media_type,
+            "idempotency_key": key,
+            "caller": "hermes_plugin",
+        }
+        if content_bytes is not None:
+            payload["content_base64"] = base64.b64encode(content_bytes).decode("ascii")
+            if filename:
+                payload["filename"] = filename
+        elif file_path:
+            payload["file_path"] = file_path
+        else:
+            return {
+                "state": "failed",
+                "error_code": "INVALID_MEDIA_REQUEST",
+                "error_message": "Either file_path or content_bytes is required",
+            }
+
+        resp = await self._http.post(
+            "/v1/messages/send-file",
+            params={"wait_ack": "true" if wait_ack else "false"},
+            json=payload,
+            timeout=httpx.Timeout(60.0, connect=3.0),
         )
         if resp.status_code >= 400:
             try:

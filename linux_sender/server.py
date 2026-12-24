@@ -29,6 +29,12 @@ class LinuxSendRequest(BaseModel):
     expectedWindowTitle: Optional[str] = None
 
 
+class LinuxSendFileRequest(BaseModel):
+    target: str = Field(min_length=1)
+    filePath: str = Field(min_length=1)
+    expectedWindowTitle: Optional[str] = None
+
+
 class LinuxPrepareTarget(BaseModel):
     target: str = Field(min_length=1)
     expectedWindowTitle: Optional[str] = None
@@ -147,8 +153,12 @@ def create_sender_app(
             out = await asyncio.to_thread(_execute_prepare)
             return JSONResponse(status_code=200, content=out)
 
-    @app.post("/send", dependencies=[Depends(require_token)])
-    async def send(req: LinuxSendRequest) -> JSONResponse:
+    async def _run_send_endpoint(
+        target: str,
+        expected_window_title: Optional[str],
+        paste_fn: Any,
+        paste_arg: str,
+    ) -> JSONResponse:
         async with _get_ui_lock():
             state = await asyncio.to_thread(backend.check_desktop_state)
             if state.desktop_locked or not state.interactive:
@@ -170,7 +180,7 @@ def create_sender_app(
                     },
                 )
 
-            expected = (req.expectedWindowTitle or "").strip()
+            expected = (expected_window_title or "").strip()
             if require_expected_title and not expected:
                 return JSONResponse(
                     status_code=400,
@@ -206,7 +216,7 @@ def create_sender_app(
                     try:
                         detached_detail_fn = getattr(backend, "try_focus_detached_chat_detail", None)
                         detached_fn = getattr(backend, "try_focus_detached_chat", None)
-                        match_title = expected or req.target
+                        match_title = expected or target
                         used_detached = False
                         if callable(detached_detail_fn) and match_title:
                             det_res: DetachedFocusResult = detached_detail_fn(match_title)
@@ -304,7 +314,7 @@ def create_sender_app(
                                         "detail": f"WeChat main WID={pinned_wid} lost foreground focus while focusing composer",
                                     }
                             else:
-                                backend.search_and_open_chat(req.target)
+                                backend.search_and_open_chat(target)
                                 if require_expected_title and expected:
                                     detail_fn = getattr(backend, "verify_active_chat_title_detail", None)
                                     if callable(detail_fn):
@@ -331,7 +341,7 @@ def create_sender_app(
                             "detail": str(exc)[:240],
                         }
                     try:
-                        _call_with_optional_wid(backend.paste_and_send_text, req.text)
+                        _call_with_optional_wid(paste_fn, paste_arg)
                     except PrePasteGuardError as guard_exc:
                         return 422, {
                             "executed": False,
@@ -350,5 +360,33 @@ def create_sender_app(
 
             status_code, payload = await asyncio.to_thread(_execute_ui)
             return JSONResponse(status_code=status_code, content=payload)
+
+    @app.post("/send", dependencies=[Depends(require_token)])
+    async def send(req: LinuxSendRequest) -> JSONResponse:
+        return await _run_send_endpoint(
+            req.target,
+            req.expectedWindowTitle,
+            backend.paste_and_send_text,
+            req.text,
+        )
+
+    @app.post("/send-file", dependencies=[Depends(require_token)])
+    async def send_file(req: LinuxSendFileRequest) -> JSONResponse:
+        paste_file_fn = getattr(backend, "paste_and_send_file", None)
+        if not callable(paste_file_fn):
+            return JSONResponse(
+                status_code=501,
+                content={
+                    "executed": False,
+                    "error_code": "FILE_SEND_UNSUPPORTED",
+                    "detail": "Linux sender backend does not implement paste_and_send_file",
+                },
+            )
+        return await _run_send_endpoint(
+            req.target,
+            req.expectedWindowTitle,
+            paste_file_fn,
+            req.filePath,
+        )
 
     return app

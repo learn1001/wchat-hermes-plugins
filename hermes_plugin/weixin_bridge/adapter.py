@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import mimetypes
+from pathlib import Path
 import re
 import time
+from urllib.parse import unquote, urlparse
 import uuid
 from collections import deque
 from typing import Any, Mapping, Optional
@@ -41,6 +44,38 @@ _PLATFORM_HINT = (
     "friendly (WeChat does not render Markdown headers or tables). In group chats, only reply directly to the "
     "question asked without repeating recent chat noise."
 )
+
+
+_MAX_MEDIA_BYTES = 25 * 1024 * 1024
+_IMAGE_MIME_TO_EXT = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+}
+
+
+def _resolve_local_media_path(raw: str) -> Optional[Path]:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.lower().startswith("file://"):
+        parsed = urlparse(s)
+        local_str = unquote(parsed.path or "")
+        # On Windows file:///C:/foo -> /C:/foo; strip leading slash before drive letter
+        if re.match(r"^/[A-Za-z]:[\\/]", local_str):
+            local_str = local_str[1:]
+        p = Path(local_str)
+    elif s.lower().startswith(("http://", "https://")):
+        return None
+    else:
+        p = Path(s).expanduser()
+    try:
+        return p.resolve()
+    except OSError:
+        return p
 
 
 _ACCOUNT_SUFFIX_RE = re.compile(r"_[0-9a-f]{4}$")
@@ -540,6 +575,226 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
             error_kind="transient" if retryable else "forbidden",
         )
 
+    async def _send_media_bytes(
+        self,
+        chat_id: str,
+        *,
+        data: bytes,
+        filename: str,
+        media_type: str,
+        caption: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+    ) -> SendResult:
+        if not data:
+            return SendResult(success=False, error="empty_media_payload", retryable=False, error_kind="forbidden")
+        if len(data) > _MAX_MEDIA_BYTES:
+            return SendResult(
+                success=False,
+                error=f"media_too_large ({len(data)} bytes > {_MAX_MEDIA_BYTES} bytes)",
+                retryable=False,
+                error_kind="forbidden",
+            )
+
+        data_hash = hashlib.sha256(data).hexdigest()[:16]
+        turn_hint = str((metadata or {}).get("turn_id") or (metadata or {}).get("message_id") or "").strip()
+        nonce = turn_hint or uuid.uuid4().hex[:12]
+        idem_key = f"hbf_{nonce}_{data_hash}"
+
+        try:
+            rec = await self.client.send_file(
+                chat_id,
+                content_bytes=data,
+                filename=filename,
+                media_type=media_type,
+                idempotency_key=idem_key,
+                wait_ack=True,
+            )
+        except Exception as exc:
+            is_connect_err = False
+            if _DEPS_AVAILABLE:
+                is_connect_err = isinstance(exc, (_httpx_probe.ConnectError, _httpx_probe.ConnectTimeout))
+            if is_connect_err:
+                return SendResult(
+                    success=False,
+                    error=str(exc) or "bridge_connect_failed",
+                    retryable=True,
+                    error_kind="transient",
+                )
+            logger.warning(
+                "Weixin Bridge send_file raised post-connect error for %s (%s); treating as UNKNOWN (no retry)",
+                chat_id,
+                exc,
+            )
+            return SendResult(
+                success=False,
+                error=str(exc) or "delivery_unknown_transport_error",
+                retryable=False,
+                error_kind="unknown",
+            )
+
+        state = rec.get("state")
+        err_code = str(rec.get("error_code") or "")
+        placeholder = "[图片]" if media_type == "image" else f"[文件] {filename}"
+        if state == "confirmed":
+            self._record_assistant_reply(chat_id, caption.strip() if caption and caption.strip() else placeholder)
+            if caption and caption.strip():
+                await self.send(chat_id, caption.strip(), reply_to=reply_to, metadata=metadata)
+            return SendResult(
+                success=True,
+                message_id=rec.get("platform_message_id") or rec.get("delivery_id"),
+                raw_response=rec,
+            )
+        if state in {"unknown", "awaiting_ack"}:
+            if state == "awaiting_ack" or err_code == "ACK_TIMEOUT":
+                self._record_assistant_reply(chat_id, caption.strip() if caption and caption.strip() else placeholder)
+            return SendResult(
+                success=False,
+                error=rec.get("error_message") or "delivery_unknown_not_retried",
+                raw_response=rec,
+                retryable=False,
+                error_kind="unknown",
+            )
+        retryable = err_code in {
+            "WECHATBRIDGE_UNREACHABLE",
+            "WINDOWS_SENDER_UNREACHABLE",
+            "LINUX_SENDER_UNREACHABLE",
+        }
+        return SendResult(
+            success=False,
+            error=rec.get("error_message") or err_code or "send_file_failed",
+            raw_response=rec,
+            retryable=retryable,
+            error_kind="transient" if retryable else "forbidden",
+        )
+
+    async def send_image_file(
+        self,
+        chat_id: str,
+        image_path: str,
+        caption: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> SendResult:
+        _ = kwargs
+        resolved = _resolve_local_media_path(image_path)
+        if resolved is None or not resolved.is_file():
+            return SendResult(
+                success=False,
+                error=f"image_file_not_found: {image_path}",
+                retryable=False,
+                error_kind="forbidden",
+            )
+        try:
+            data = await asyncio.to_thread(resolved.read_bytes)
+        except OSError as exc:
+            return SendResult(success=False, error=f"image_read_failed: {exc}", retryable=False, error_kind="forbidden")
+        return await self._send_media_bytes(
+            chat_id,
+            data=data,
+            filename=resolved.name or "image.png",
+            media_type="image",
+            caption=caption,
+            reply_to=reply_to,
+            metadata=metadata,
+        )
+
+    async def send_image(
+        self,
+        chat_id: str,
+        image_url: str,
+        caption: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        local = _resolve_local_media_path(image_url)
+        if local is not None:
+            return await self.send_image_file(
+                chat_id,
+                str(local),
+                caption=caption,
+                reply_to=reply_to,
+                metadata=metadata,
+            )
+
+        if not _DEPS_AVAILABLE:
+            return await super().send_image(chat_id, image_url, caption=caption, reply_to=reply_to, metadata=metadata)
+
+        try:
+            try:
+                dl_client = _httpx_probe.AsyncClient(
+                    timeout=_httpx_probe.Timeout(20.0, connect=5.0),
+                    follow_redirects=True,
+                    trust_env=True,
+                )
+            except Exception:
+                dl_client = _httpx_probe.AsyncClient(
+                    timeout=_httpx_probe.Timeout(20.0, connect=5.0),
+                    follow_redirects=True,
+                    trust_env=False,
+                )
+            async with dl_client:
+                resp = await dl_client.get(image_url)
+                resp.raise_for_status()
+                data = resp.content
+                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        except Exception as exc:
+            logger.warning("Weixin Bridge: failed to download image URL %s (%s); falling back to link", image_url, exc)
+            return await super().send_image(chat_id, image_url, caption=caption, reply_to=reply_to, metadata=metadata)
+
+        if not data or len(data) > _MAX_MEDIA_BYTES:
+            return await super().send_image(chat_id, image_url, caption=caption, reply_to=reply_to, metadata=metadata)
+
+        url_name = Path(unquote(urlparse(image_url).path or "")).name
+        ext = Path(url_name).suffix.lower() if url_name else ""
+        if not ext:
+            ext = _IMAGE_MIME_TO_EXT.get(ctype) or mimetypes.guess_extension(ctype) or ".png"
+        filename = url_name if (url_name and Path(url_name).suffix) else f"image{ext}"
+
+        return await self._send_media_bytes(
+            chat_id,
+            data=data,
+            filename=filename,
+            media_type="image",
+            caption=caption,
+            reply_to=reply_to,
+            metadata=metadata,
+        )
+
+    async def send_document(
+        self,
+        chat_id: str,
+        file_path: str,
+        caption: Optional[str] = None,
+        file_name: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> SendResult:
+        _ = kwargs
+        resolved = _resolve_local_media_path(file_path)
+        if resolved is None or not resolved.is_file():
+            return SendResult(
+                success=False,
+                error=f"document_not_found: {file_path}",
+                retryable=False,
+                error_kind="forbidden",
+            )
+        try:
+            data = await asyncio.to_thread(resolved.read_bytes)
+        except OSError as exc:
+            return SendResult(success=False, error=f"document_read_failed: {exc}", retryable=False, error_kind="forbidden")
+        return await self._send_media_bytes(
+            chat_id,
+            data=data,
+            filename=(file_name or resolved.name or "attachment.bin"),
+            media_type="file",
+            caption=caption,
+            reply_to=reply_to,
+            metadata=metadata,
+        )
+
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         if chat_id not in self._sessions_cache:
             try:
@@ -580,16 +835,41 @@ async def _standalone_send(
     media_files: Optional[list[str]] = None,
     force_document: bool = False,
 ) -> dict[str, Any]:
+    _ = thread_id
     extra = getattr(pconfig, "extra", None) or {}
     url, token = resolve_bridge_connection(extra)
     if not url:
         return {"error": "WEIXIN_BRIDGE_URL is not configured"}
     client = BridgeClient(base_url=url, token=token)
     try:
-        rec = await client.send_text(chat_id, message, wait_ack=True)
-        if rec.get("state") == "confirmed":
-            return {"success": True, "message_id": rec.get("platform_message_id") or rec.get("delivery_id")}
-        return {"error": rec.get("error_message") or rec.get("state") or "send_failed"}
+        last_msg_id: Optional[str] = None
+        for raw_path in media_files or []:
+            resolved = _resolve_local_media_path(raw_path)
+            if resolved is None or not resolved.is_file():
+                return {"error": f"media file not found: {raw_path}"}
+            data = await asyncio.to_thread(resolved.read_bytes)
+            if len(data) > _MAX_MEDIA_BYTES:
+                return {"error": f"media file exceeds 25 MB limit: {resolved.name}"}
+            rec_f = await client.send_file(
+                chat_id,
+                content_bytes=data,
+                filename=resolved.name,
+                media_type="file" if force_document else "auto",
+                wait_ack=True,
+            )
+            if rec_f.get("state") != "confirmed":
+                return {"error": rec_f.get("error_message") or rec_f.get("state") or "send_file_failed"}
+            last_msg_id = rec_f.get("platform_message_id") or rec_f.get("delivery_id")
+
+        if (message or "").strip():
+            rec = await client.send_text(chat_id, message, wait_ack=True)
+            if rec.get("state") != "confirmed":
+                return {"error": rec.get("error_message") or rec.get("state") or "send_failed"}
+            last_msg_id = rec.get("platform_message_id") or rec.get("delivery_id")
+
+        if last_msg_id is None:
+            return {"error": "neither message nor media_files was provided"}
+        return {"success": True, "message_id": last_msg_id}
     finally:
         await client.aclose()
 

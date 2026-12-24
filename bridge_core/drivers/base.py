@@ -33,3 +33,11 @@ class PlatformDriver(Protocol):
         expected_window_title: Optional[str],
         text: str,
     ) -> DriverSendOutcome: ...
+
+    async def verify_and_send_file(
+        self,
+        session_id: str,
+        search_target: str,
+        expected_window_title: Optional[str],
+        file_path: str,
+    ) -> DriverSendOutcome: ...

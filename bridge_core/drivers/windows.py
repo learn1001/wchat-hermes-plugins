@@ -22,7 +22,11 @@ from bridge_core.models import (
     NormalizedMessage,
 )
 from windows_sender.backend import Win32UIABackend, WindowsDesktopBackend
-from windows_sender.executor import execute_windows_prepare, execute_windows_send
+from windows_sender.executor import (
+    execute_windows_prepare,
+    execute_windows_send,
+    execute_windows_send_file,
+)
 from wxexport_reader.backend import LiveWxExportBackend, WxExportBackend
 from wxexport_reader.models import ReaderConfig, ReaderHealth, default_cache_dir
 
@@ -267,7 +271,7 @@ class WindowsDriver:
                 "realtime_push": self._realtime_connected,
                 "send_text": send_ok,
                 "desktop_unlocked": not desktop_locked,
-                "send_file": False,
+                "send_file": send_ok,
                 "window_title_check": self.window_title_strict,
                 "embedded_single_process": True,
             },
@@ -498,4 +502,64 @@ class WindowsDriver:
             retryable=(status_code == 503),
             error_code=str(body.get("error_code") or f"HTTP_{status_code}"),
             error_message=str(body.get("detail") or "send aborted")[:240],
+        )
+
+    async def verify_and_send_file(
+        self,
+        session_id: str,
+        search_target: str,
+        expected_window_title: Optional[str],
+        file_path: str,
+    ) -> DriverSendOutcome:
+        _ = session_id
+        sender = self._get_sender()
+        if sender is None:
+            return DriverSendOutcome(
+                executed=False,
+                retryable=False,
+                error_code="WINDOWS_SENDER_UNAVAILABLE",
+                error_message=self._sender_init_error or "Embedded Windows sender unavailable",
+            )
+        expected = expected_window_title if self.window_title_strict else None
+        try:
+            async with self._get_ui_lock():
+                status_code, body = await asyncio.to_thread(
+                    execute_windows_send_file,
+                    sender,
+                    target=search_target,
+                    file_path=file_path,
+                    expected_window_title=expected,
+                    require_expected_title=self.window_title_strict,
+                    detached_only=self.detached_only,
+                )
+        except Exception as exc:
+            return DriverSendOutcome(
+                executed=False,
+                uncertain=True,
+                retryable=False,
+                error_code="WINDOWS_SENDER_EXCEPTION_UNKNOWN",
+                error_message=str(exc)[:240],
+            )
+
+        if status_code == 200 and body.get("executed") is True:
+            return DriverSendOutcome(executed=True)
+
+        if (
+            body.get("executed") is None
+            or body.get("error_code") == "UI_STATE_UNKNOWN"
+            or (status_code >= 500 and status_code not in {501, 503})
+        ):
+            return DriverSendOutcome(
+                executed=False,
+                uncertain=True,
+                retryable=False,
+                error_code=str(body.get("error_code") or f"HTTP_{status_code}"),
+                error_message=str(body.get("detail") or "file send outcome uncertain")[:240],
+            )
+
+        return DriverSendOutcome(
+            executed=False,
+            retryable=(status_code == 503),
+            error_code=str(body.get("error_code") or f"HTTP_{status_code}"),
+            error_message=str(body.get("detail") or "file send aborted")[:240],
         )

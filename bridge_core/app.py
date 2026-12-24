@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hmac
 import logging
 import os
+import re
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -484,10 +488,61 @@ def create_app(config: Optional[BridgeConfig] = None, driver: Optional[PlatformD
         return await runtime.send_queue.submit_text(req, wait_ack=wait_ack)
 
     @app.post("/v1/messages/send-file", dependencies=[Depends(require_token)])
-    async def send_file(req: SendFileRequest) -> dict[str, Any]:
+    async def send_file(req: SendFileRequest, wait_ack: bool = True) -> DeliveryRecord:
         runtime.guard.require_send(req.session_id)
-        runtime.guard.validate_file_path(req.file_path)
-        raise HTTPException(status_code=501, detail="send-file is scheduled for P1")
+        has_path = bool((req.file_path or "").strip())
+        has_b64 = bool((req.content_base64 or "").strip())
+        if not has_path and not has_b64:
+            raise HTTPException(status_code=400, detail="Either file_path or content_base64 is required")
+        if has_path and has_b64:
+            raise HTTPException(status_code=400, detail="Provide only one of file_path or content_base64")
+
+        if has_path:
+            resolved = runtime.guard.validate_file_path(req.file_path or "")
+            return await runtime.send_queue.submit_file(
+                req,
+                resolved_path=resolved,
+                cleanup_after_send=False,
+                wait_ack=wait_ack,
+            )
+
+        max_upload_bytes = 25 * 1024 * 1024
+        raw_b64 = (req.content_base64 or "").strip()
+        if len(raw_b64) > int(max_upload_bytes * 4 / 3) + 1024:
+            raise HTTPException(status_code=413, detail="Uploaded media exceeds 25 MB limit")
+        try:
+            payload_bytes = base64.b64decode(raw_b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid content_base64: {exc}") from exc
+        if not payload_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded media payload is empty")
+        if len(payload_bytes) > max_upload_bytes:
+            raise HTTPException(status_code=413, detail="Uploaded media exceeds 25 MB limit")
+
+        raw_name = Path((req.filename or "").strip()).name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name).strip("._")
+        if not safe_name:
+            safe_name = "image.png" if req.media_type == "image" else "attachment.bin"
+        if "." not in safe_name and req.media_type == "image":
+            safe_name = f"{safe_name}.png"
+
+        stage_dir = Path(runtime.config.server.db_path).resolve().parent / "outbound_media"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        staged_path = stage_dir / f"{uuid.uuid4().hex[:12]}_{safe_name}"
+        staged_path.write_bytes(payload_bytes)
+        try:
+            return await runtime.send_queue.submit_file(
+                req,
+                resolved_path=staged_path,
+                cleanup_after_send=True,
+                wait_ack=wait_ack,
+            )
+        except Exception:
+            try:
+                staged_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     @app.get("/v1/deliveries/{delivery_id}", dependencies=[Depends(require_token)])
     async def get_delivery(delivery_id: str) -> DeliveryRecord:

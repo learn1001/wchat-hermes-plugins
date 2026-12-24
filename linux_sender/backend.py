@@ -690,6 +690,39 @@ class X11Backend:
             last_err = res.stderr.strip() or f"rc={res.returncode}"
         raise RuntimeError(f"Failed to set X11 clipboard (install xclip or xsel): {last_err}")
 
+    def _set_clipboard_file(self, file_path: str, *, mark_modified: bool = True) -> None:
+        resolved = Path(file_path).resolve()
+        if not resolved.is_file():
+            raise PrePasteGuardError("FILE_NOT_FOUND", f"File does not exist: {file_path}")
+        image_mimes = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".bmp": "image/bmp",
+            ".webp": "image/webp",
+        }
+        mime = image_mimes.get(resolved.suffix.lower())
+        if mime:
+            res = self._run_x11(
+                ["xclip", "-selection", "clipboard", "-t", mime, "-i", str(resolved)],
+                timeout=5.0,
+            )
+        else:
+            res = self._run_x11(
+                ["xclip", "-i", "-selection", "clipboard", "-t", "text/uri-list"],
+                input_text=f"{resolved.as_uri()}\r\n",
+                timeout=5.0,
+            )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Failed to set X11 clipboard file via xclip (rc={res.returncode}): {res.stderr.strip()}"
+            )
+        if mark_modified:
+            ctx = self._get_active_send_context()
+            if ctx is not None:
+                ctx.clipboard_modified = True
+
     def capture_send_context(self) -> SendContext:
         ctx = SendContext()
         if self.restore_focus:
@@ -1151,6 +1184,41 @@ class X11Backend:
         if r_paste.returncode != 0:
             raise RuntimeError(f"xdotool Ctrl+V failed (rc={r_paste.returncode}): {r_paste.stderr.strip()}")
         time.sleep(self.paste_delay_s)
+        r_enter = self._run_x11(["xdotool", "key", "--clearmodifiers", "Return"], timeout=3.0)
+        if r_enter.returncode != 0:
+            raise RuntimeError(f"xdotool Return failed (rc={r_enter.returncode}): {r_enter.stderr.strip()}")
+        if self.post_send_restore_delay_s > 0:
+            time.sleep(self.post_send_restore_delay_s)
+
+    def paste_and_send_file(self, file_path: str, *, expected_wid: int = 0) -> None:
+        resolved = Path(file_path).resolve()
+        if not resolved.is_file():
+            raise PrePasteGuardError("FILE_NOT_FOUND", f"File does not exist: {file_path}")
+        wid = self._get_active_chat_wid()
+        if wid <= 0:
+            raise PrePasteGuardError("WECHAT_WINDOW_NOT_FOUND", "No active WeChat WID pinned for file send")
+        if expected_wid and wid != expected_wid:
+            raise PrePasteGuardError(
+                "WINDOW_HANDLE_MISMATCH",
+                f"Active WeChat WID={wid} does not match verified WID={expected_wid}; aborted before file paste",
+            )
+        actual = self._get_active_window_id()
+        if actual != wid:
+            raise PrePasteGuardError(
+                "WECHAT_NOT_FOREGROUND",
+                f"WeChat WID={wid} lost foreground focus before file paste (actual_active_wid={actual})",
+            )
+        self._set_clipboard_file(str(resolved))
+        actual_after = self._get_active_window_id()
+        if actual_after != wid:
+            raise PrePasteGuardError(
+                "WECHAT_NOT_FOREGROUND",
+                f"WeChat WID={wid} lost foreground focus immediately before Ctrl+V (actual_active_wid={actual_after})",
+            )
+        r_paste = self._run_x11(["xdotool", "key", "--clearmodifiers", "ctrl+v"], timeout=3.0)
+        if r_paste.returncode != 0:
+            raise RuntimeError(f"xdotool Ctrl+V failed (rc={r_paste.returncode}): {r_paste.stderr.strip()}")
+        time.sleep(max(self.paste_delay_s, 0.5))
         r_enter = self._run_x11(["xdotool", "key", "--clearmodifiers", "Return"], timeout=3.0)
         if r_enter.returncode != 0:
             raise RuntimeError(f"xdotool Return failed (rc={r_enter.returncode}): {r_enter.stderr.strip()}")

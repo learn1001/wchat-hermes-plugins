@@ -100,7 +100,10 @@ class SendTextRequest(BaseModel):
 
 class SendFileRequest(BaseModel):
     session_id: str
-    file_path: str
+    file_path: Optional[str] = None
+    content_base64: Optional[str] = None
+    filename: Optional[str] = None
+    media_type: Literal["auto", "image", "file"] = "auto"
     idempotency_key: str = Field(min_length=8, max_length=128)
     caller: str = "hermes_plugin"
 

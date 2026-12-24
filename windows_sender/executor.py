@@ -68,14 +68,15 @@ def execute_windows_prepare(
     return 200, {"prepared": all_ok, "results": results}
 
 
-def execute_windows_send(
+def _execute_windows_send_action(
     backend: WindowsDesktopBackend,
     *,
     target: str,
-    text: str,
-    expected_window_title: Optional[str] = None,
-    require_expected_title: bool = True,
-    detached_only: bool = False,
+    expected_window_title: Optional[str],
+    require_expected_title: bool,
+    detached_only: bool,
+    paste_fn: Any,
+    paste_arg: str,
 ) -> tuple[int, dict[str, Any]]:
     """Run strict foreground-verified, HWND-pinned 3-tier UI send on Windows."""
     state = backend.check_desktop_state()
@@ -253,7 +254,7 @@ def execute_windows_send(
                 "detail": str(exc)[:240],
             }
         try:
-            _call_with_optional_hwnd(backend.paste_and_send_text, text)
+            _call_with_optional_hwnd(paste_fn, paste_arg)
         except PrePasteGuardError as guard_exc:
             return 422, {
                 "executed": False,
@@ -269,3 +270,52 @@ def execute_windows_send(
                 "detail": f"Post-paste send state unknown: {exc}"[:240],
             }
         return 200, {"executed": True, "route": route, "error_code": None, "detail": "OK"}
+
+
+def execute_windows_send(
+    backend: WindowsDesktopBackend,
+    *,
+    target: str,
+    text: str,
+    expected_window_title: Optional[str] = None,
+    require_expected_title: bool = True,
+    detached_only: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Run strict foreground-verified, HWND-pinned 3-tier text send on Windows."""
+    return _execute_windows_send_action(
+        backend,
+        target=target,
+        expected_window_title=expected_window_title,
+        require_expected_title=require_expected_title,
+        detached_only=detached_only,
+        paste_fn=backend.paste_and_send_text,
+        paste_arg=text,
+    )
+
+
+def execute_windows_send_file(
+    backend: WindowsDesktopBackend,
+    *,
+    target: str,
+    file_path: str,
+    expected_window_title: Optional[str] = None,
+    require_expected_title: bool = True,
+    detached_only: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Run strict foreground-verified, HWND-pinned 3-tier image/file send on Windows."""
+    paste_file_fn = getattr(backend, "paste_and_send_file", None)
+    if not callable(paste_file_fn):
+        return 501, {
+            "executed": False,
+            "error_code": "FILE_SEND_UNSUPPORTED",
+            "detail": "Windows sender backend does not implement paste_and_send_file",
+        }
+    return _execute_windows_send_action(
+        backend,
+        target=target,
+        expected_window_title=expected_window_title,
+        require_expected_title=require_expected_title,
+        detached_only=detached_only,
+        paste_fn=paste_file_fn,
+        paste_arg=file_path,
+    )
