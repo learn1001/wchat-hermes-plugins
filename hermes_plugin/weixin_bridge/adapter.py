@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import logging
 import mimetypes
 from pathlib import Path
@@ -11,6 +12,7 @@ import re
 import time
 from urllib.parse import unquote, urlparse
 import uuid
+import xml.etree.ElementTree as ET
 from collections import deque
 from typing import Any, Mapping, Optional
 
@@ -79,6 +81,30 @@ def _resolve_local_media_path(raw: str) -> Optional[Path]:
 
 
 _ACCOUNT_SUFFIX_RE = re.compile(r"_[0-9a-f]{4}$")
+_XML_APPMSG_TITLE_RE = re.compile(r"<appmsg\b[^>]*>.*?<title>(.*?)</title>", re.DOTALL | re.IGNORECASE)
+_XML_ANY_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_readable_text_from_xml(raw_xml: str) -> str:
+    """Defense-in-depth extraction of human text (e.g. quoted reply <title>) from raw WeChat XML."""
+    stripped = (raw_xml or "").lstrip()
+    if not stripped.startswith("<"):
+        return raw_xml
+    try:
+        root = ET.fromstring(stripped)
+        title = (root.findtext(".//appmsg/title") or root.findtext(".//title") or "").strip()
+        if title:
+            return title
+    except ET.ParseError:
+        m = _XML_APPMSG_TITLE_RE.search(stripped) or _XML_ANY_TITLE_RE.search(stripped)
+        if m:
+            val = m.group(1)
+            if val.startswith("<![CDATA[") and val.endswith("]]>"):
+                val = val[9:-3]
+            cleaned = html.unescape(val).strip()
+            if cleaned:
+                return cleaned
+    return ""
 
 
 def _wxid_matches(candidate: Any, my_wxid: str) -> bool:
@@ -394,6 +420,10 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
         sender_id = str(payload.get("sender_id") or session_id)
         sender_name = str(payload.get("sender_name") or sender_id)
         text = str(payload.get("content") or "")
+        if text.lstrip().startswith("<"):
+            extracted = _extract_readable_text_from_xml(text)
+            if extracted:
+                text = extracted
         if kind != "text" and (not text.strip() or text.lstrip().startswith("<")):
             placeholders = {
                 "image": "[图片]",
@@ -402,6 +432,7 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
                 "emoji": "[表情]",
                 "file": "[文件]",
                 "link": "[链接]",
+                "reply": "[引用消息]",
             }
             text = placeholders.get(kind, f"[{kind}]")
         ts = int(payload.get("timestamp") or 0)
@@ -435,6 +466,15 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
             return False
 
         logger.info("IntentGate allowed msg in %s (%s): %s", session_id, decision.route, decision.reason)
+        channel_ctx = decision.channel_context or ""
+        for att in payload.get("attachments") or []:
+            if isinstance(att, Mapping) and att.get("type") == "quote":
+                q_sender = str(att.get("sender") or "").strip()
+                q_content = str(att.get("content") or "").strip()
+                if q_content:
+                    quote_line = f"[引用消息] {q_sender}: {q_content}" if q_sender else f"[引用消息] {q_content}"
+                    channel_ctx = f"{channel_ctx}\n{quote_line}".strip() if channel_ctx else quote_line
+                break
         source = self.build_source(
             chat_id=session_id,
             chat_name=group_name,
@@ -452,7 +492,7 @@ class WeixinBridgeAdapter(BasePlatformAdapter):
             source=source,
             message_id=msg_id or None,
             reply_to_message_id=payload.get("reply_to_id"),
-            channel_context=decision.channel_context,
+            channel_context=channel_ctx or None,
             reply_expected=True,
         )
         await self.handle_message(event)

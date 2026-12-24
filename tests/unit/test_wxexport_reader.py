@@ -314,3 +314,76 @@ def test_wal_fingerprint_invalidation_error_classification_and_waiting_state(tmp
     assert h_wait.database_ready is False
     assert h_wait.error_code == "WECHAT_PROCESS_NOT_FOUND"
     waiting_backend.close()
+
+
+def test_wechat4_composite_quote_reply_parsing_and_windows_driver_normalization(tmp_path: Path) -> None:
+    from bridge_core.drivers.windows import WindowsDriver
+    from bridge_core.models import MessageKind
+    from wxexport_reader.parser import parse_appmsg_details, split_wechat_local_type
+
+    # WeChat 4.x composite local_type = (57 << 32) | 49 = 244813135921
+    quote_local_type = (57 << 32) | 49
+    assert quote_local_type == 244813135921
+    assert split_wechat_local_type(quote_local_type) == (49, 57)
+
+    quote_xml = (
+        "<msg><appmsg appid='' sdkver='0'>"
+        "<title>@Tim\u2005帮我总结下刚才那段</title>"
+        "<type>57</type>"
+        "<refermsg><type>1</type><svrid>888111</svrid>"
+        "<displayname>Alice</displayname><content>刚才发的原始日志</content></refermsg>"
+        "</appmsg></msg>"
+    )
+    assert infer_wechat_raw_type(quote_local_type, quote_xml) == 49
+    assert clean_message_content(quote_local_type, quote_xml) == "@Tim\u2005帮我总结下刚才那段"
+    details = parse_appmsg_details(quote_xml, local_sub_type=57)
+    assert details["title"] == "@Tim\u2005帮我总结下刚才那段"
+    assert details["reply_to_id"] == "888111"
+    assert details["quoted_sender"] == "Alice"
+    assert details["quoted_content"] == "刚才发的原始日志"
+    assert details["is_quote"] is True
+
+    # Malformed XML with unescaped '&' still extracts <title> cleanly via regex fallback
+    malformed_xml = "<msg><appmsg><title>@Tim A & B</title><type>57</type><refermsg><svrid>999</svrid><displayname>Bob</displayname><content>x & y</content></refermsg></appmsg></msg>"
+    assert clean_message_content(quote_local_type, malformed_xml) == "@Tim A & B"
+
+    # End-to-end PlainSQLiteReader -> WindowsDriver normalization
+    plain_root = tmp_path / "plain_quote"
+    msg_db = create_synthetic_plain4(plain_root)
+    room_id = "555666@chatroom"
+    table = "Msg_" + hashlib.md5(room_id.encode("utf-8")).hexdigest()
+    conn = sqlite3.connect(str(msg_db))
+    conn.execute(
+        f'INSERT INTO "{table}" VALUES (5, "svr_105", ?, 1, 1766456050, 1766456050005, ?, NULL)',
+        (quote_local_type, f"wxid_alice_demo:\n{quote_xml}"),
+    )
+    conn.commit()
+    conn.close()
+
+    reader = PlainSQLiteReader(plain_root, account_wxid="wxid_bot_demo_c3f4")
+    try:
+        msgs = reader.get_messages(room_id, limit=10)
+        q_item = msgs[-1]
+        assert q_item["id"] == "svr_105"
+        assert q_item["type"] == 49
+        assert q_item["subType"] == 57
+        assert q_item["content"] == "@Tim\u2005帮我总结下刚才那段"
+        assert q_item["replyToId"] == "888111"
+        assert q_item["quotedSender"] == "Alice"
+        assert q_item["quotedContent"] == "刚才发的原始日志"
+
+        wd = WindowsDriver(my_wxid="wxid_bot_demo")
+        norm = wd._normalize_chatlog_item(room_id, q_item)
+        assert norm.kind == MessageKind.REPLY
+        assert norm.content == "@Tim\u2005帮我总结下刚才那段"
+        assert norm.reply_to_id == "888111"
+        assert norm.attachments == [
+            {
+                "type": "quote",
+                "reply_to_id": "888111",
+                "sender": "Alice",
+                "content": "刚才发的原始日志",
+            }
+        ]
+    finally:
+        reader.close()

@@ -702,3 +702,94 @@ async def test_adapter_refreshes_metadata_when_bridge_reports_wechat_online() ->
     assert adapter._group_bot_names.get("5480@chatroom") == ["Tim"]
     assert refreshes["members"] >= 2
     await adapter.disconnect()
+
+
+async def test_quoted_reply_with_mention_preserves_text_and_triggers_fastpath() -> None:
+    now = int(time.time())
+    gate = GroupIntentGate(
+        typesafe_client=TypeSafeIntentClient(
+            api_key="",  # no TypeSafe key -> ONLY @-mention fast-pass can allow
+        )
+    )
+
+    class _DummyClient:
+        async def aclose(self) -> None:
+            return None
+
+    adapter = WeixinBridgeAdapter(PlatformConfig(), bridge_client=_DummyClient(), intent_gate=gate)
+    adapter._sessions_cache = {
+        "5480@chatroom": {
+            "session_id": "5480@chatroom",
+            "chat_type": "group",
+            "display_name": "机器人测试",
+            "intent_gate_enabled": True,
+        }
+    }
+    adapter._group_bot_names = {"5480@chatroom": ["Tim"]}
+
+    # 1. Normalized kind="reply" with @Tim and quote attachment -> fast-pass allowed & quote added to channel_context
+    ok_reply = await adapter.process_bridge_message(
+        {
+            "session_id": "5480@chatroom",
+            "chat_type": "group",
+            "platform_message_id": "q_msg_1",
+            "sender_id": "wxid_alice",
+            "sender_name": "Alice",
+            "is_self": False,
+            "kind": "reply",
+            "content": "@Tim\u2005帮我分析下这条",
+            "reply_to_id": "888111",
+            "attachments": [{"type": "quote", "sender": "Bob", "content": "报错堆栈内容", "reply_to_id": "888111"}],
+            "timestamp": now,
+        }
+    )
+    assert ok_reply is True
+    assert adapter._last_intent_decision is not None
+    assert adapter._last_intent_decision.route == "mention_fastpath"
+    assert len(adapter.handled_events) == 1
+    assert adapter.handled_events[0].text == "@Tim\u2005帮我分析下这条"
+    assert adapter.handled_events[0].reply_to_message_id == "888111"
+    assert "[引用消息] Bob: 报错堆栈内容" in (adapter.handled_events[0].channel_context or "")
+
+    # 2. Defense-in-depth: even if upstream emits kind="other" + raw quote XML, extract <title> instead of "[other]"
+    raw_quote_xml = (
+        "<msg><appmsg><title>@Tim\u2005看看这个引用</title><type>57</type>"
+        "<refermsg><type>1</type><svrid>888112</svrid><content>旧消息</content></refermsg></appmsg></msg>"
+    )
+    ok_raw = await adapter.process_bridge_message(
+        {
+            "session_id": "5480@chatroom",
+            "chat_type": "group",
+            "platform_message_id": "q_msg_2",
+            "sender_id": "wxid_alice",
+            "sender_name": "Alice",
+            "is_self": False,
+            "kind": "other",
+            "content": raw_quote_xml,
+            "timestamp": now + 1,
+        }
+    )
+    assert ok_raw is True
+    assert adapter._last_intent_decision.route == "mention_fastpath"
+    assert adapter.handled_events[1].text == "@Tim\u2005看看这个引用"
+
+    # 3. Safety: quoting an old message containing "@Tim" when reply itself does NOT mention Tim -> NOT fast-passed
+    ok_non_mention = await adapter.process_bridge_message(
+        {
+            "session_id": "5480@chatroom",
+            "chat_type": "group",
+            "platform_message_id": "q_msg_3",
+            "sender_id": "wxid_alice",
+            "sender_name": "Alice",
+            "is_self": False,
+            "kind": "reply",
+            "content": "哈哈确实是这样",
+            "reply_to_id": "888113",
+            "attachments": [{"type": "quote", "sender": "Bob", "content": "@Tim 刚才说得对"}],
+            "timestamp": now + 2,
+        }
+    )
+    assert ok_non_mention is False
+    assert adapter._last_intent_decision.route != "mention_fastpath"
+
+    await adapter.disconnect()

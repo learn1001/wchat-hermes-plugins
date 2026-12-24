@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
@@ -19,6 +20,11 @@ _ZSTD_MAX_OUTPUT = 64 * 1024 * 1024
 _ACCOUNT_SUFFIX_RE = re.compile(r"_[0-9a-fA-F]{4}$")
 _GROUP_SENDER_PREFIX_RE = re.compile(r"^([A-Za-z0-9_\-@]{3,64}):\r?\n", re.DOTALL)
 _XML_TAG_RE = re.compile(r"<[^>]+>")
+_APPMSG_TITLE_RE = re.compile(r"<appmsg\b[^>]*>.*?<title>(.*?)</title>", re.DOTALL | re.IGNORECASE)
+_ANY_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.DOTALL | re.IGNORECASE)
+_APPMSG_TYPE_RE = re.compile(r"<appmsg\b[^>]*>.*?<type>\s*(\d+)\s*</type>", re.DOTALL | re.IGNORECASE)
+_REFERMSG_BLOCK_RE = re.compile(r"<refermsg\b[^>]*>(.*?)</refermsg>", re.DOTALL | re.IGNORECASE)
+_REFER_TAG_RE_CACHE: dict[str, re.Pattern[str]] = {}
 
 _TYPE_HINTS: tuple[tuple[str, int], ...] = (
     ("<revokemsg", 10002),
@@ -90,48 +96,141 @@ def strip_group_sender_prefix(content: str) -> tuple[Optional[str], str]:
     return candidate, content[m.end() :]
 
 
+def split_wechat_local_type(local_type: int) -> tuple[int, int]:
+    """Unpack WeChat 4.x 64-bit composite local_type ``(sub_type << 32) | base_type``."""
+    val = int(local_type or 0)
+    if val < 0:
+        val &= 0xFFFFFFFFFFFFFFFF
+    base_type = val & 0xFFFFFFFF
+    sub_type = (val >> 32) & 0xFFFFFFFF
+    return base_type, sub_type
+
+
 def infer_wechat_raw_type(local_type: int, content: str) -> int:
-    """Infer standard WeChat message type when 4.x stores ``local_type=1`` with XML payload."""
-    if local_type not in (0, 1):
-        return local_type
+    """Infer standard WeChat base message type, handling 4.x composite types and XML payloads."""
+    base_type, _sub_type = split_wechat_local_type(local_type)
+    if base_type not in (0, 1):
+        return base_type
     stripped = (content or "").lstrip()
     if not stripped.startswith("<"):
-        return local_type or 1
+        return base_type or 1
     head = stripped[:512].lower()
     for marker, mapped in _TYPE_HINTS:
         if marker in head:
             return mapped
-    return local_type or 1
+    return base_type or 1
+
+
+def _regex_tag_text(xml_text: str, tag: str) -> str:
+    pat = _REFER_TAG_RE_CACHE.get(tag)
+    if pat is None:
+        pat = re.compile(rf"<{tag}>(.*?)</{tag}>", re.DOTALL | re.IGNORECASE)
+        _REFER_TAG_RE_CACHE[tag] = pat
+    m = pat.search(xml_text)
+    if not m:
+        return ""
+    raw = m.group(1)
+    if raw.startswith("<![CDATA[") and raw.endswith("]]>"):
+        raw = raw[9:-3]
+    return html.unescape(raw).strip()
+
+
+def parse_appmsg_details(content: str, *, local_sub_type: int = 0) -> dict[str, Any]:
+    """Extract structured title, appmsg subtype, and quoted refermsg fields from WeChat appmsg XML."""
+    text = (content or "").strip()
+    if not text.startswith("<"):
+        return {"title": text, "sub_type": local_sub_type}
+
+    title = ""
+    sub_type = int(local_sub_type or 0)
+    reply_to_id = ""
+    quoted_sender = ""
+    quoted_content = ""
+    has_refermsg = False
+
+    try:
+        root = ET.fromstring(text)
+        title = (root.findtext(".//appmsg/title") or root.findtext(".//title") or "").strip()
+        raw_sub = (root.findtext(".//appmsg/type") or "").strip()
+        if raw_sub.isdigit() and not sub_type:
+            sub_type = int(raw_sub)
+        refer = root.find(".//appmsg/refermsg")
+        if refer is None:
+            refer = root.find(".//refermsg")
+        if refer is not None:
+            has_refermsg = True
+            reply_to_id = (refer.findtext("svrid") or "").strip()
+            quoted_sender = (refer.findtext("displayname") or refer.findtext("chatusr") or refer.findtext("fromusr") or "").strip()
+            ref_raw_type = int((refer.findtext("type") or "1").strip()) if (refer.findtext("type") or "").strip().isdigit() else 1
+            ref_body = (refer.findtext("content") or "").strip()
+            if ref_body:
+                quoted_content = clean_message_content(ref_raw_type, ref_body)
+    except ET.ParseError:
+        # Fallback for WeChat XML containing unescaped '&' or control characters
+        m_title = _APPMSG_TITLE_RE.search(text) or _ANY_TITLE_RE.search(text)
+        if m_title:
+            raw_t = m_title.group(1)
+            if raw_t.startswith("<![CDATA[") and raw_t.endswith("]]>"):
+                raw_t = raw_t[9:-3]
+            title = html.unescape(raw_t).strip()
+        if not sub_type:
+            m_type = _APPMSG_TYPE_RE.search(text)
+            if m_type:
+                sub_type = int(m_type.group(1))
+        m_ref = _REFERMSG_BLOCK_RE.search(text)
+        if m_ref:
+            has_refermsg = True
+            ref_xml = m_ref.group(1)
+            reply_to_id = _regex_tag_text(ref_xml, "svrid")
+            quoted_sender = _regex_tag_text(ref_xml, "displayname") or _regex_tag_text(ref_xml, "chatusr")
+            ref_body = _regex_tag_text(ref_xml, "content")
+            if ref_body:
+                ref_type_s = _regex_tag_text(ref_xml, "type")
+                ref_raw_type = int(ref_type_s) if ref_type_s.isdigit() else 1
+                quoted_content = clean_message_content(ref_raw_type, ref_body)
+
+    if has_refermsg and not sub_type:
+        sub_type = 57
+    return {
+        "title": title,
+        "sub_type": sub_type,
+        "reply_to_id": reply_to_id,
+        "quoted_sender": quoted_sender,
+        "quoted_content": quoted_content[:240] if quoted_content else "",
+        "is_quote": bool(has_refermsg or sub_type == 57),
+    }
 
 
 def clean_message_content(raw_type: int, content: str) -> str:
     """Normalize XML-backed payloads (quote/appmsg/revoke/media) into readable text."""
+    base_type, sub_type = split_wechat_local_type(raw_type)
     text = (content or "").strip()
     if not text:
-        return _KIND_PLACEHOLDERS.get(raw_type, "")
+        return _KIND_PLACEHOLDERS.get(base_type, "")
     if not text.startswith("<"):
         return text
+
+    if base_type == 49 or "<appmsg" in text[:512].lower():
+        details = parse_appmsg_details(text, local_sub_type=sub_type)
+        if details["title"]:
+            return str(details["title"])
+        return "[文件]" if details["sub_type"] == 6 else "[链接]"
 
     try:
         root = ET.fromstring(text)
     except ET.ParseError:
-        if raw_type in (10000, 10002):
+        if base_type in (10000, 10002):
             cleaned = _XML_TAG_RE.sub("", text).strip()
             return cleaned or "[系统消息]"
-        return _KIND_PLACEHOLDERS.get(raw_type, text)
+        return _KIND_PLACEHOLDERS.get(base_type, text)
 
-    if raw_type == 49:
-        title = (root.findtext(".//appmsg/title") or root.findtext(".//title") or "").strip()
-        if title:
-            return title
-        return "[链接]"
-    if raw_type in (10000, 10002):
+    if base_type in (10000, 10002):
         replace_msg = (root.findtext(".//revokemsg/replacemsg") or "").strip()
         if replace_msg:
             return replace_msg
         cleaned = _XML_TAG_RE.sub("", text).strip()
         return cleaned or "[系统消息]"
-    return _KIND_PLACEHOLDERS.get(raw_type, text)
+    return _KIND_PLACEHOLDERS.get(base_type, text)
 
 
 def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -566,14 +665,23 @@ class PlainSQLiteReader:
                 if is_self and self_wxid:
                     sender_id = self_wxid
 
-                raw_type = infer_wechat_raw_type(int(local_type or 1), text)
-                cleaned = clean_message_content(raw_type, text)
+                local_type_int = int(local_type or 1)
+                _base_lt, local_sub_type = split_wechat_local_type(local_type_int)
+                raw_type = infer_wechat_raw_type(local_type_int, text)
+                appmsg_details: dict[str, Any] = {}
+                if raw_type == 49 and text.lstrip().startswith("<"):
+                    appmsg_details = parse_appmsg_details(text, local_sub_type=local_sub_type)
+                    cleaned = str(appmsg_details.get("title") or "").strip() or (
+                        "[文件]" if appmsg_details.get("sub_type") == 6 else "[链接]"
+                    )
+                else:
+                    cleaned = clean_message_content(raw_type, text)
 
                 svr_str = str(server_id).strip() if server_id not in (None, "", 0, "0") else ""
                 stable_id = svr_str or f"{db_path.stem}:{local_id_int}:{ts}"
                 sender_name = self._display_name_for(sender_id, contacts, group_nicks)
 
-                item = {
+                item: dict[str, Any] = {
                     "id": stable_id,
                     "localId": local_id_int,
                     "seq": seq_val,
@@ -584,6 +692,15 @@ class PlainSQLiteReader:
                     "type": raw_type,
                     "content": cleaned,
                 }
+                effective_sub = int(appmsg_details.get("sub_type") or local_sub_type or 0)
+                if effective_sub:
+                    item["subType"] = effective_sub
+                if appmsg_details.get("reply_to_id"):
+                    item["replyToId"] = appmsg_details["reply_to_id"]
+                if appmsg_details.get("quoted_sender"):
+                    item["quotedSender"] = appmsg_details["quoted_sender"]
+                if appmsg_details.get("quoted_content"):
+                    item["quotedContent"] = appmsg_details["quoted_content"]
                 collected.append((ts, local_id_int, item))
 
         # Sort newest-first to apply offset/limit cleanly, then return chronological order.

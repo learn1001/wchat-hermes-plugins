@@ -208,7 +208,9 @@ class WindowsDriver:
             self._lifecycle_detail = health.detail or health.error_code or "wxexport backend degraded"
 
     def _normalize_chatlog_item(self, session_id: str, item: dict[str, Any]) -> NormalizedMessage:
-        raw_type = int(item.get("type") if item.get("type") is not None else 1)
+        raw_type_full = int(item.get("type") if item.get("type") is not None else 1)
+        base_type = raw_type_full & 0xFFFFFFFF
+        sub_type = int(item.get("subType") or ((raw_type_full >> 32) & 0xFFFFFFFF) or 0)
         ts = _parse_iso_or_epoch_ts(item.get("time") or item.get("createTime") or item.get("timestamp"))
         seq_val = int(item.get("seq") or 0)
         sender_id = str(item.get("sender") or item.get("senderUsername") or session_id).strip()
@@ -221,6 +223,28 @@ class WindowsDriver:
             svr_id = f"local_{local_id}_{ts}"
         else:
             svr_id = str(seq_val or "")
+
+        reply_to_id = str(item.get("replyToId") or item.get("reply_to_id") or "").strip() or None
+        if base_type == 49 and (sub_type == 57 or reply_to_id):
+            kind = MessageKind.REPLY
+        elif base_type == 49 and sub_type == 6:
+            kind = MessageKind.FILE
+        else:
+            kind = _WECHAT_RAW_KIND_MAP.get(base_type, MessageKind.OTHER)
+
+        attachments: list[dict[str, Any]] = []
+        quoted_sender = str(item.get("quotedSender") or "").strip()
+        quoted_content = str(item.get("quotedContent") or "").strip()
+        if quoted_sender or quoted_content or reply_to_id:
+            attachments.append(
+                {
+                    "type": "quote",
+                    "reply_to_id": reply_to_id or "",
+                    "sender": quoted_sender,
+                    "content": quoted_content,
+                }
+            )
+
         return NormalizedMessage(
             session_id=session_id,
             chat_type=chat_type_for_session(session_id),
@@ -231,9 +255,11 @@ class WindowsDriver:
             sender_id=sender_id,
             sender_name=item.get("senderName") or None,
             is_self=is_self,
-            kind=_WECHAT_RAW_KIND_MAP.get(raw_type, MessageKind.OTHER),
+            kind=kind,
             content=str(item.get("content") or ""),
-            raw_type=raw_type,
+            raw_type=base_type,
+            reply_to_id=reply_to_id,
+            attachments=attachments,
         )
 
     async def get_account_status(self) -> AccountStatus:
